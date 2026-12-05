@@ -1,3 +1,4 @@
+// v0.92.0-rc25: built-in MP/GAMMA scene/scope handoff; retired scope experiment switches.
 // Anomaly NGX Bridge v0.4.4: menu no-level frames retain native display dimensions, gameplay uses SR.
 // Engine input targets are resized at construction; NGX produces native-resolution output.
 // This build fixes the D3D11 viewport/scissor not restored in v0.3.7's final composite.
@@ -11,7 +12,9 @@
 #include <Windows.h>
 #include <winver.h> // diagnostic DLL file-version reporting only
 #include <d3d11_1.h>
+#include <wrl/client.h>
 #include <d3dcompiler.h>
+#include <d3d11shader.h>
 #include <dxgi.h>
 #include <cstdint>
 #include <cstdio>
@@ -247,18 +250,26 @@ static unsigned long long g_srMenuNgxSkipped = 0;
 // both $user$generic0 and $user$generic1 as menu-pass outputs on the healthy
 // DLAA path. Preserve ONLY their initial allocations; NEVER swap live COM
 // resource pointers (the unsafe v040 target bank has been removed).
+// v0.92.0-rc8: MP-only control experiment. The original low-resolution
+// compositor input is presented with a verified native backbuffer viewport,
+// without replacing it with NGX output. This separates an NGX handoff-loss
+// from an upstream post-FX/render-resolution failure. Disabled by default.
+// rc8 original-final bypass was conclusive (scope unchanged). Retired in rc9.
+// Remaining compositor behavior is identical to the verified rc6/rc7 path.
 static bool g_srNativeGeneric01OptIn = false;
 static bool g_srNativeGeneric0 = true;
 static bool g_srNativeGeneric1 = true;
 // v0.4.5: opt-in raster-state correction for native-sized UI render targets.
 // Only the rasterizer viewport/scissor is changed; never replace pointers or
 // change SR scene dimensions. Runs on the validated immediate render thread.
-static bool g_srUiNativeRasterEnabled = true;
-static bool g_srUiRasterGeneric01 = true;
-static bool g_srUiRasterOutside = true;
-static bool g_srUiRasterInsideOther = true; // experimental: native RT only, generic0/1 stay scaled
-static bool g_srUiRasterNamedInsideOnly = false; // 1 = UI / viewport2 / scopeRT allowlist
-static bool g_srUiRasterScissor = true;
+// v0.92.0-rc3: fixed multiplayer native UI raster policy, verified in-game.
+// No INI override: older per-target switches caused HUD positions to diverge.
+static constexpr bool g_srUiNativeRasterEnabled = true;
+static constexpr bool g_srUiRasterGeneric01 = false;
+static constexpr bool g_srUiRasterOutside = true;
+static constexpr bool g_srUiRasterInsideOther = true;
+static constexpr bool g_srUiRasterNamedInsideOnly = false;
+static constexpr bool g_srUiRasterScissor = true;
 static thread_local bool g_srUiRasterReentry = false;
 static unsigned long long g_srUiRasterCorrections = 0;
 static unsigned long long g_srUiRasterSkips = 0;
@@ -298,6 +309,11 @@ static bool g_pauseAutoEnabled = false;
 static bool g_pauseAutoActive = false;
 static wchar_t g_pauseAutoMarker[MAX_PATH+72]{};
 static wchar_t g_pauseAutoAck[MAX_PATH+72]{};
+// rc27: constructor-owned fast pause request, separate from the legacy
+// render-confirmed handshake. The generation + launcher token bind it to one
+// live renderer; a stale request cannot arm a future reconstruction.
+static wchar_t g_mpPauseEarlyPath[MAX_PATH+72]{};
+static wchar_t g_mpPauseStatusPath[MAX_PATH+72]{};
 static char g_pauseAutoPending[96]{};
 static DWORD g_pauseAutoPendingTick = 0;
 static unsigned g_pauseAutoNoLevelFrames = 0;
@@ -382,8 +398,63 @@ static unsigned long long g_srPauseSidecarOmSwaps = 0;
 static unsigned long long g_srPauseSidecarCompositeSwaps = 0;
 static unsigned long long g_srPauseSidecarMisses = 0;
 static unsigned g_srPauseSidecarFailureLogs = 0;
-static bool g_srNativeViewportFix = true;
-static bool g_srNativeScissorFix = true;
+static constexpr bool g_srNativeViewportFix = true;
+static constexpr bool g_srNativeScissorFix = true;
+// v0.91.9 (MP only): validate the actual DXGI-owned back buffer and scope
+// the correction to its final six-index draw. Never leave a forced viewport
+// behind after the engine composite, unlike the v0.91.8 global correction.
+static constexpr bool g_mpScopedBackbufferRaster = true;
+// The MP compositor may draw to a native-sized intermediate before the real
+// swap chain. Permit that only after the verified NGX SRV handoff bound a new
+// output in this exact compositor call; never infer from dimensions alone.
+static constexpr bool g_mpAllowNativeHandoffTarget = true;
+static thread_local bool t_mpInsideEngineComposite = false;
+// rc11: keep all scene-sized post-FX on the scene coordinate system. Test
+// reconstruction at the verified native consumer, never at an arbitrary low RT.
+// rc12: retire the late experiment at compile time. Old rc11 INIs cannot rearm it.
+static constexpr bool g_mpLatePostFxEvaluate = false;
+static constexpr bool g_mpPostFxOrderTrace = true;
+// Retired rc13-rc23 experiments: permanently disabled in the release adapter.
+// 1: coherent aliases on verified final draw; 2: no NGX evaluation at scene scale.
+static constexpr unsigned g_mpScopeExperiment = 0;
+// rc19: evidence capture, not a new rendering experiment.
+static bool MpLensHistoryEnabled() {return g_mpScopeExperiment==9 || g_mpScopeExperiment==10;}
+static bool MpDepthPairEnabled() {return g_mpScopeExperiment==13 || g_mpScopeExperiment==14;}
+static bool MpLensMrtDepthEnabled() {return g_mpScopeExperiment==15 || g_mpScopeExperiment==16;}
+static bool MpLensPixelEnabled() {return g_mpScopeExperiment==11 || g_mpScopeExperiment==12 || MpDepthPairEnabled() || MpLensMrtDepthEnabled();}
+static bool MpScopeInspectEnabled() {return g_mpScopeExperiment==6 || g_mpScopeExperiment==7 || g_mpScopeExperiment==8 || MpLensHistoryEnabled() || MpLensPixelEnabled();}
+static bool MpScopeDispatchInspectEnabled() {return g_mpScopeExperiment==7 || g_mpScopeExperiment==8;}
+static bool g_mpReplayApplied = false;
+static constexpr bool g_mpScopeAllocationMap = false;
+// rc14: read-only copy tracking, separate from UI raster identity cache.
+static constexpr bool g_mpScopeCopyTrace = false;
+// rc25: built-in scene/secondary-view resource handoff for MP and GAMMA.
+static constexpr bool g_mpSceneHandoffEnabled = true;
+static ID3D11Texture2D* g_mpScopeCopyTargets[2]{}; // borrowed comparison identities
+static LONG64 g_mpScopeCopyGeneration = -1;
+static bool MpScopeOriginalJitter() {
+    return g_mpScopeExperiment==3 && g_srScaleReady && g_srStartupMode!=0;
+}
+static bool g_mpLatePostFxFailed = false; // session fallback after an unproven draw
+static thread_local void* t_mpLateRenderer = nullptr;
+static thread_local LONG64 t_mpLateCall = 0;
+static thread_local bool t_mpLateEvaluating = false;
+static unsigned long long g_mpLateAttempts = 0;
+static unsigned long long g_mpLateSuccess = 0;
+static unsigned long long g_mpPostFxAnchorSamples = 0;
+static thread_local LONG64 t_mpPostFxTraceWorld = -1;
+static thread_local unsigned t_mpPostFxTraceEngine = 0;
+static thread_local unsigned t_mpPostFxTraceSeq = 0;
+static thread_local unsigned t_mpPostFxTraceCompositeSeq = 0;
+
+static unsigned long long g_mpBackbufferRasterFixes = 0;
+static unsigned long long g_mpBackbufferRasterRestores = 0;
+static unsigned long long g_mpBackbufferOutputMismatches = 0;
+static unsigned long long g_mpBackbufferOtherViewport = 0;
+static unsigned long long g_mpBackbufferAlreadyNative = 0;
+static unsigned long long g_mpBackbufferSkippedNonBackbuffer = 0;
+// Structural anchor recovered relative to the resolved FullFrame function.
+static std::uintptr_t g_mpPauseCompositeCallerRva = 0;
 static unsigned long long g_srViewportFixCalls = 0;
 static unsigned long long g_srViewportAfterOriginalMismatches = 0;
 
@@ -418,12 +489,14 @@ static bool g_jitterHookActive = false;
 static bool g_jitterDegradedToZero = false;
 static unsigned g_lastUnmatchedFrame = 0;
 static unsigned g_consecutiveUnmatchedFrames = 0;
-static bool EffectiveJitter() { return g_jitterHookActive && !g_jitterDegradedToZero; }
+static bool EffectiveJitter() { return g_jitterHookActive && !g_jitterDegradedToZero && !MpScopeOriginalJitter(); }
 static void* g_manualJitterAlloc = nullptr;
 static wchar_t g_controlName[120]{};
 static bool g_autoEnable = true;
-static constexpr unsigned g_haltonPhases = 8u; // v0.91.5 fixed: no in-game/INI phase switching
-static int g_jitterPercent = 100; // experimental 0..125; 100 matches validated baseline
+static constexpr unsigned g_haltonPhases = 8u; // validated DLAA/native baseline
+// v0.92.0-rc3: multiplayer DLSS phase counts are fixed by allocated render mode.
+// Renderer rebuild resets NGX history. No phase-count UI or INI override.
+static int g_jitterPercent = 80; // multiplayer user baseline; actual strength scales with allocated render/output ratio
 static int g_ssfxSyncMode = 1; // v0.91.4: match release menu/INI default (1=Sync Halton, 0=Off)
 static bool g_ssfxSyncHookInstalled = false;
 static LONG64 g_ssfxCalls = 0;
@@ -444,7 +517,7 @@ struct MpSettingsSnapshot {
     bool enabled = true;
     int preset = 0;
     int mode = 0;
-    int jitterPercent = 100;
+    int jitterPercent = 80;
     int sharpnessPercent = 0;
     int syncMode = 1; // v0.91.4: keep worker snapshot consistent with checked release default
 };
@@ -504,6 +577,22 @@ struct SRModePlan {
     bool valid=false;
 };
 static SRModePlan g_srPlans[5]{};
+static unsigned g_srPlanOutputW=0,g_srPlanOutputH=0;
+static bool ValidOutputSize(unsigned w,unsigned h) {
+    return w>=32 && h>=32 && w<=D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
+        h<=D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+}
+static bool PlanMatchesOutput(unsigned w,unsigned h) {
+    return g_srPlanOutputW==w && g_srPlanOutputH==h;
+}
+// Cold-start only: no initialized SDK yet. Native-menu bootstrap normally
+// queries NGX before the first reduced allocation. Validate provisional sizes
+// against the SDK before evaluating; never manufacture a valid SDK plan.
+static unsigned ProvisionalSceneAxis(unsigned output,int mode) {
+    static constexpr unsigned num[]={1,2,58,1,1},den[]={1,3,100,2,3};
+    if(mode<0 || mode>4)return output;
+    return static_cast<unsigned>((static_cast<unsigned long long>(output)*num[mode]+den[mode]/2)/den[mode]);
+}
 static const wchar_t* ModeName(int mode) {
     switch (mode) {
       case 1: return L"QUALITY"; case 2: return L"BALANCED";
@@ -605,6 +694,8 @@ static void Log(const wchar_t* fmt, ...);
 // of per-draw / per-jitter sample-site checks.
 static constexpr bool g_profilerEnabled = false;
 static bool g_releaseDiagnosticsEnabled = false;
+// v0.92.0-rc9 extends the read-only scope trace with shader-resource sizes.
+static constexpr bool g_scopeProbeEnabled = false;
 static volatile LONG g_releaseCriticalLogCount = 0;
 static unsigned g_profilerSampleEvery = 120;
 static unsigned g_profilerReportSamples = 16;
@@ -1143,6 +1234,30 @@ static unsigned g_handoffSavedCount = 0;
 // To build a troubleshooting variant, use the archived diagnostic sources.
 static void Log(const wchar_t*, ...) {}
 
+// Opt-in, low-volume compatibility events only. The release's frequently
+// called legacy Log() remains a zero-cost no-op by design, preserving the
+// multiplayer shader/NGX performance path. This is NOT a general log switch.
+static void MpResolutionTrace(const wchar_t* fmt, ...) {
+    if(!g_releaseDiagnosticsEnabled || !g_logPath[0])return;
+    wchar_t message[760]{};
+    va_list args;va_start(args,fmt);
+    _vsnwprintf_s(message,_countof(message),_TRUNCATE,fmt,args);
+    va_end(args);
+    wchar_t line[900]{};
+    _snwprintf_s(line,_countof(line),_TRUNCATE,L"[pid=%lu tick=%lu] %ls\r\n",
+        GetCurrentProcessId(),GetTickCount(),message);
+    char utf8[3600]{};
+    const int chars=WideCharToMultiByte(CP_UTF8,0,line,-1,utf8,
+        static_cast<int>(sizeof(utf8)),nullptr,nullptr);
+    if(chars<=1)return;
+    HANDLE f=CreateFileW(g_logPath,FILE_APPEND_DATA,
+        FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(f==INVALID_HANDLE_VALUE)return;
+    DWORD written=0;WriteFile(f,utf8,static_cast<DWORD>(chars-1),&written,nullptr);
+    CloseHandle(f);
+}
+
+
 // Hook the actual D3D11 immediate-context method (vtable slot 8), not a
 // guessed engine instruction address. Only operate inside the already-hooked
 // original composite, on the NGX render thread, and only when its SRV refers
@@ -1151,10 +1266,16 @@ static void STDMETHODCALLTYPE HookPSSetShaderResources(
     ID3D11DeviceContext* ctx, UINT startSlot, UINT viewCount,
     ID3D11ShaderResourceView* const* views) {
     if (!g_originalPSSetShaderResources) return;
+    if(t_mpLateEvaluating) {g_originalPSSetShaderResources(ctx,startSlot,viewCount,views);return;}
     V083SrvScope v083TotalSrvHookTax;
     // Native DLAA uses mode 0: no shader-resource inspection or substitutions.
     // Keep this fast path first because PSSetShaderResources is a hot D3D call.
-    if (MpEffectiveHandoffMode() == 0) {
+    if (MpEffectiveHandoffMode() == 0 ||
+        (g_srScaleReady && g_activeMode != 0)) {
+        // In DLSS modes the NGX output is native-sized. Redirecting any PS
+        // binding in the intermediate 3D/scope/post-FX chain would feed that
+        // native-sized texture into low-resolution engine passes. For DLSS,
+        // bind only at the verified final DXGI backbuffer DrawIndexed call.
         g_originalPSSetShaderResources(ctx, startSlot, viewCount, views);
         return;
     }
@@ -1170,6 +1291,12 @@ static void STDMETHODCALLTYPE HookPSSetShaderResources(
     for (UINT i = 0; i < viewCount; ++i) remapped[i] = views[i];
     bool replaced = false;
     for (UINT i = 0; i < viewCount; ++i) {
+        // Reduced-resolution presentation needs only the authenticated scene
+        // input at PS t1. Preserve other original shader inputs so custom
+        // scope/postprocess shaders can continue using the engine textures.
+        // Native DLAA keeps its established binding behavior.
+        if (g_srScaleReady && g_activeMode != 0 && startSlot + i != 1u)
+            continue;
         if (!views[i]) continue;
         ID3D11Resource* source = nullptr;
         views[i]->GetResource(&source);
@@ -1224,6 +1351,10 @@ static void STDMETHODCALLTYPE HookPSSetShaderResources(
         ++g_handoffTotalBindings;
         if (g_profilerEnabled && g_activeMode>=0 && g_activeMode<5)
             ++g_v083SrvMatches[g_activeMode];
+        // Diagnostic-only confirmation of the MP texture replacement.
+        if(g_scopeProbeEnabled && g_handoffTotalBindings%120==0)
+            MpResolutionTrace(L"SCOPE_HANDOFF adapter=MP replacement=1 slot=%u mode=%d count=%llu",
+                startSlot+i,g_handoffMode,g_handoffTotalBindings);
         if (g_handoffTotalBindings <= 8 || g_handoffTotalBindings % 2400 == 0) {
             Log(L"SR_HANDOFF_SRV_BIND slot=%u input=%p ngx_output=%p viewformat=%u mode=%d total=%llu",
                 startSlot + i, g_handoffSceneColor, g_handoffPresentedTexture,
@@ -1358,10 +1489,14 @@ static bool RefreshScratchForMode() {
         static_cast<unsigned>(result), static_cast<unsigned long long>(bytes));
     return true;
 }
-static bool RecreateFeature(int mode, unsigned renderW, unsigned renderH) {
+static bool RecreateFeature(int mode, unsigned renderW, unsigned renderH,
+                            unsigned outputW=0,unsigned outputH=0) {
     if (g_state != 1 || !g_params || !g_ngxContext || !g_feature ||
         !g_displayWidth || !g_displayHeight) return false;
-    if (mode != 0 && (!g_srPlans[mode].valid ||
+    if(!outputW && !outputH){outputW=g_displayWidth;outputH=g_displayHeight;}
+    if(!ValidOutputSize(outputW,outputH) || mode<0 || mode>4 ||
+       (mode==0 && (renderW!=outputW || renderH!=outputH)))return false;
+    if (mode != 0 && (!PlanMatchesOutput(outputW,outputH) || !g_srPlans[mode].valid ||
         renderW != g_srPlans[mode].width || renderH != g_srPlans[mode].height)) {
         Log(L"SR_REFUSED_RECREATE mode=%ls reason=unverified_input_size input=%ux%u",
             ModeName(mode), renderW, renderH);
@@ -1369,12 +1504,14 @@ static bool RecreateFeature(int mode, unsigned renderW, unsigned renderH) {
     }
     const int oldMode = g_activeMode;
     const unsigned oldW = g_activeRenderWidth, oldH = g_activeRenderHeight;
+    const unsigned oldOutputW=g_displayWidth,oldOutputH=g_displayHeight;
     ID3DDeviceContextState* previous = nullptr;
     if (g_context1 && g_isolatedState)
         g_context1->SwapDeviceContextState(g_isolatedState, &previous);
     NVSDK_NGX_Result rc = NVSDK_NGX_D3D11_ReleaseFeature(g_feature);
     g_feature = nullptr;
     Log(L"NGX_MODE_RELEASE previous=%ls result=0x%08X", ModeName(oldMode), static_cast<unsigned>(rc));
+    g_displayWidth=outputW;g_displayHeight=outputH;
     SetFeatureModeParams(mode, renderW, renderH);
     if (RefreshScratchForMode())
         rc = NVSDK_NGX_D3D11_CreateFeature(g_ngxContext,
@@ -1385,6 +1522,7 @@ static bool RecreateFeature(int mode, unsigned renderW, unsigned renderH) {
         static_cast<unsigned>(rc),g_feature);
     if (NVSDK_NGX_FAILED(rc) || !g_feature) {
         // Attempt to recover the previous known-good feature. No stale handle reuse.
+        g_displayWidth=oldOutputW;g_displayHeight=oldOutputH;
         SetFeatureModeParams(oldMode, oldW, oldH);
         const bool scratchOkay = RefreshScratchForMode();
         const NVSDK_NGX_Result restore = scratchOkay ?
@@ -1423,7 +1561,7 @@ static MpSettingsSnapshot ReadMpSettingsSnapshot(const FILETIME& writeTime) {
     GetPrivateProfileStringW(L"DLAA", L"upscaler_mode", L"dlaa", text, _countof(text), g_settingsFile);
     result.mode = ParseMode(text);
     result.jitterPercent = std::clamp(static_cast<int>(GetPrivateProfileIntW(
-        L"DLAA", L"jitter_percent", 100, g_settingsFile)), 0, 125);
+        L"DLAA", L"jitter_percent", 80, g_settingsFile)), 0, 125);
     result.sharpnessPercent = std::clamp(static_cast<int>(GetPrivateProfileIntW(
         L"DLAA", L"sharpness_percent", 0, g_settingsFile)), 0, 100);
     result.syncMode = std::clamp(static_cast<int>(GetPrivateProfileIntW(
@@ -1870,7 +2008,7 @@ static void ReloadSettingsOnRenderThread(bool force = false) {
         // Original synchronous fallback when the worker is disabled or unavailable.
         WIN32_FILE_ATTRIBUTE_DATA attr{};
         if (!GetFileAttributesExW(g_settingsFile, GetFileExInfoStandard, &attr)) {
-            if (force) Log(L"SETTINGS_NOT_FOUND path=%ls; defaults enabled=1 preset=DEFAULT halton=8", g_settingsFile);
+            if (force) Log(L"SETTINGS_NOT_FOUND path=%ls; defaults enabled=1 preset=DEFAULT jitter_policy=allocated_mode", g_settingsFile);
             return;
         }
         if (g_settingsPresent && !force &&
@@ -1922,7 +2060,7 @@ static void ReloadSettingsOnRenderThread(bool force = false) {
             g_consecutiveUnmatchedFrames = 0;
             g_previousQpc.QuadPart = 0;
         }
-        Log(L"SETTINGS_APPLIED enabled=%d upscaler=%ls preset=%ls halton=%u jitter_percent=%d sharpness_percent=%d sss_sync=%d reset=%d file=%ls",
+        Log(L"SETTINGS_APPLIED enabled=%d upscaler=%ls preset=%ls halton_base=%u jitter_percent=%d sharpness_percent=%d sss_sync=%d reset=%d file=%ls",
             enabled ? 1 : 0, ModeName(requestedMode), PresetName(preset), g_haltonPhases,
             g_jitterPercent, g_sharpnessPercent, g_ssfxSyncMode,
             (presetChange || modeChange || jitterChange || syncChange) ? 1 : 0, g_settingsFile);
@@ -2015,7 +2153,9 @@ static bool SetupAdapter(ID3D11Device* device, LUID* outLuid) {
 // This is a read-only design probe; no new NGX feature is created here.
 static void LogOptimalSRModes(NVSDK_NGX_Parameter* capabilities, unsigned outputWidth,
                               unsigned outputHeight) {
-    if (!g_srProbeEnabled || !capabilities || !outputWidth || !outputHeight) return;
+    if (!capabilities || !ValidOutputSize(outputWidth,outputHeight)) return;
+    for(auto& plan:g_srPlans)plan=SRModePlan{};
+    g_srPlanOutputW=outputWidth;g_srPlanOutputH=outputHeight;
     struct Mode { const wchar_t* name; NVSDK_NGX_PerfQuality_Value quality; };
     static const Mode modes[] = {
         {L"QUALITY", NVSDK_NGX_PerfQuality_Value_MaxQuality},
@@ -2031,13 +2171,15 @@ static void LogOptimalSRModes(NVSDK_NGX_Parameter* capabilities, unsigned output
             capabilities, outputWidth, outputHeight, mode.quality,
             &optimalW, &optimalH, &maxW, &maxH, &minW, &minH,
             &recommendedSharpness);
-        const bool usable = NVSDK_NGX_SUCCEED(rc) && optimalW > 0 && optimalH > 0 &&
-            optimalW <= outputWidth && optimalH <= outputHeight &&
+        const bool usable = NVSDK_NGX_SUCCEED(rc) && optimalW >= 15 && optimalH >= 15 &&
+            optimalW < outputWidth && optimalH < outputHeight &&
             minW <= optimalW && optimalW <= maxW &&
             minH <= optimalH && optimalH <= maxH;
         const int idx = static_cast<int>(&mode - &modes[0]) + 1;
         if (idx >= 1 && idx <= 4) {
             g_srPlans[idx] = { optimalW, optimalH, minW, minH, maxW, maxH, usable };
+            MpResolutionTrace(L"SR_MODE_PLAN_DYNAMIC mode=%ls valid=%d input=%ux%u output=%ux%u",
+                mode.name,usable?1:0,optimalW,optimalH,outputWidth,outputHeight);
         }
         Log(L"SR_MODE_PLAN name=%ls result=0x%08X valid=%u input=%ux%u output=%ux%u range_min=%ux%u range_max=%ux%u sdk_sharpness=%.3f",
             mode.name, static_cast<unsigned>(rc), usable ? 1u : 0u,
@@ -2048,8 +2190,43 @@ static void LogOptimalSRModes(NVSDK_NGX_Parameter* capabilities, unsigned output
         ModeName(g_requestedMode),g_srScaleReady?1:0);
 }
 
+// Queries are size-keyed and only made on the established render thread.
+static bool EnsureOutputPlans(unsigned w,unsigned h) {
+    if(!ValidOutputSize(w,h))return false;
+    if(PlanMatchesOutput(w,h))return true;
+    if(!g_ngxDevice || !g_renderTid || GetCurrentThreadId()!=g_renderTid ||
+       (g_state!=1 && g_state!=3))return false;
+    NVSDK_NGX_Parameter* caps=nullptr;
+    const auto rc=NVSDK_NGX_D3D11_GetCapabilityParameters(&caps);
+    if(NVSDK_NGX_FAILED(rc) || !caps)return false;
+    LogOptimalSRModes(caps,w,h);
+    NVSDK_NGX_D3D11_DestroyParameters(caps);
+    return PlanMatchesOutput(w,h);
+}
+static int SelectSceneDimensions(int mode,unsigned w,unsigned h,unsigned& sceneW,unsigned& sceneH) {
+    sceneW=w;sceneH=h;
+    if(mode<1 || mode>4 || !ValidOutputSize(w,h))return 0;
+    if(EnsureOutputPlans(w,h)) {
+        const auto& plan=g_srPlans[mode];
+        if(plan.valid){sceneW=plan.width;sceneH=plan.height;return mode;}
+        MpResolutionTrace(L"SR_MODE_UNSUPPORTED mode=%ls output=%ux%u fallback=DLAA",ModeName(mode),w,h);
+        return 0;
+    }
+    if(g_ngxDevice && g_renderTid && GetCurrentThreadId()==g_renderTid && (g_state==1 || g_state==3)) {
+        MpResolutionTrace(L"SR_PLAN_QUERY_FAILED mode=%ls output=%ux%u fallback=DLAA",ModeName(mode),w,h);
+        return 0;
+    }
+    // Before SDK initialization (or a constructor on a different thread),
+    // use the original ratio policy, with exact SDK verification at evaluation.
+    sceneW=ProvisionalSceneAxis(w,mode);sceneH=ProvisionalSceneAxis(h,mode);
+    if(sceneW<15 || sceneH<15 || sceneW>=w || sceneH>=h){sceneW=w;sceneH=h;return 0;}
+    MpResolutionTrace(L"SR_MODE_PROVISIONAL mode=%ls input=%ux%u output=%ux%u sdk_validation_pending=1",ModeName(mode),sceneW,sceneH,w,h);
+    return mode;
+}
+
 // Called once on the already-proven renderer thread, before the original call.
 static bool InitializeNgx(ID3D11Device* device, unsigned w, unsigned h) {
+    if(!ValidOutputSize(w,h))return false;
     Log(L"NGX_BEGIN device=%p resolution=%ux%u", device, w, h);
     g_displayWidth = w;g_displayHeight = h;
     g_activeRenderWidth = w;g_activeRenderHeight = h;g_activeMode=0;
@@ -2276,7 +2453,13 @@ static void PauseDiagFrameStart() {
         w.sceneViewport+=f.sceneViewport;w.nativeViewport+=f.nativeViewport;
         // Candidate only: other in-game overlays may share some of the same
         // signature. Labels for inventory/PDA/console are needed to exclude them.
-        const bool plausible=level&&hud&&delta==0&&f.uiText>=4&&f.uiComposite!=0;
+        // On post-update MP executables the 2D text-batch caller moves independently
+        // of the six engine functions discovered by the compatibility resolver.
+        // Require the verified full-frame six-index composite plus sustained UI
+        // DrawIndexed activity. Lua's explicit menu callback is still mandatory
+        // before *any* native-mode request can be accepted.
+        const bool plausible=level&&hud&&delta==0&&f.uiComposite!=0 &&
+            (f.uiText>=4 || f.indexed>=4);
         if (plausible) {
             if(g_pauseDiagCandidateStreak<1000) ++g_pauseDiagCandidateStreak;
             g_pauseDiagResumeStreak=0;
@@ -2286,12 +2469,16 @@ static void PauseDiagFrameStart() {
         }
         if (!g_pauseDiagCandidate&&g_pauseDiagCandidateStreak==8) {
             g_pauseDiagCandidate=true;
+            MpResolutionTrace(L"PAUSE_CANDIDATE ENTER fullframe=%llu indexed=%u ui_composite=%u "
+                L"legacy_text=%u no_renderer_frames=%u",
+                g_pauseDiagFullFrames,f.indexed,f.uiComposite,f.uiText,g_pauseDiagCandidateStreak);
             Log(L"SR_PAUSE_DIAG_CANDIDATE state=ENTER stage=%ls "
                 L"fullframe=%llu engine_frame=%u evidence=no_renderer_ui_text_composite "
                 L"confirmation_required=1 no_restart=1",
                 g_pauseDiagStage,g_pauseDiagFullFrames,ReadEngineFrame());
         } else if(g_pauseDiagCandidate&&g_pauseDiagResumeStreak==3) {
             g_pauseDiagCandidate=false;
+            MpResolutionTrace(L"PAUSE_CANDIDATE EXIT fullframe=%llu",g_pauseDiagFullFrames);
             Log(L"SR_PAUSE_DIAG_CANDIDATE state=EXIT stage=%ls "
                 L"fullframe=%llu engine_frame=%u evidence=signature_absent "
                 L"confirmation_required=1 no_restart=1",
@@ -2313,7 +2500,10 @@ static void PauseDiagTraceOM(ID3D11DeviceContext* ctx,UINT count,
         GetCurrentThreadId()!=g_renderTid) return;
     const uintptr_t a=reinterpret_cast<uintptr_t>(caller);
     const uintptr_t rva=(a>=g_moduleBase&&a<g_moduleBase+0x2000000)?a-g_moduleBase:0;
-    if(rva==0x2C26DD) ++g_pauseDiagFrame.uiOutputBind;
+    // Legacy instrumentation only; not an eligibility gate. The new binary
+    // moves this call within the preceding 2D function.
+    if(rva==0x2C26DD || (kFullFrameRva==0x2CD860 && rva==0x2CD7D5))
+        ++g_pauseDiagFrame.uiOutputBind;
     if(rva!=0x25B7CE) return;
     ++g_pauseDiagFrame.uiOm;
     // We deliberately do not touch COM resource pointers; the exact UI
@@ -2327,7 +2517,7 @@ static void PauseDiagTraceDraw(ID3D11DeviceContext* ctx,void* caller,bool indexe
     if (indexed) ++f.indexed; else ++f.draw;
     const uintptr_t a=reinterpret_cast<uintptr_t>(caller);
     const uintptr_t rva=(a>=g_moduleBase&&a<g_moduleBase+0x2000000)?a-g_moduleBase:0;
-    if(indexed&&rva==0x2C2710&&count==6) ++f.uiComposite;
+    if(indexed && rva==g_mpPauseCompositeCallerRva && count==6) ++f.uiComposite;
     if(!indexed && rva==0x25B7F6 && count==6) ++f.uiQuad;
     if(!indexed || rva!=0x246161) return;
     ++f.uiText;
@@ -2420,6 +2610,8 @@ static void PauseAutoPoll() {
                 if(c=='\r'||c=='\n') {c=0;break;}
             }
             g_pauseAutoPendingTick=GetTickCount();
+            MpResolutionTrace(L"PAUSE_REQUEST received=%hs candidate=%d allocated=%ls",
+                g_pauseAutoPending,g_pauseDiagCandidate?1:0,ModeName(g_srStartupMode));
             Log(L"SR_PAUSE_AUTO_RECEIVED request=%hs candidate=%d allocated=%ls",
                 g_pauseAutoPending,g_pauseDiagCandidate?1:0,ModeName(g_srStartupMode));
         }
@@ -2464,12 +2656,16 @@ static void PauseAutoPoll() {
         g_pauseAutoPending[0]=0;
         const bool needsRestart=wasActive && g_srStartupMode==0 && g_requestedMode!=0;
         PauseAutoAck(needsRestart?"restore":"noop",token);
+        MpResolutionTrace(L"PAUSE_REQUEST restore token=%hs mode=%ls allocated=%ls restart=%d",
+            token,ModeName(g_requestedMode),ModeName(g_srStartupMode),needsRestart?1:0);
         Log(L"SR_PAUSE_AUTO_RESTORE token=%hs preferred=%ls allocated=%ls was_active=%d restart_needed=%d saved_settings_unchanged=1",
             token,ModeName(g_requestedMode),ModeName(g_srStartupMode),wasActive?1:0,needsRestart?1:0);
         return;
     }
     if(_stricmp(verb,"native")!=0) {g_pauseAutoPending[0]=0;return;}
-    if(GetTickCount()-g_pauseAutoPendingTick>3000) {
+    if(GetTickCount()-g_pauseAutoPendingTick>10000) {
+        MpResolutionTrace(L"PAUSE_REQUEST rejected=timeout token=%hs candidate=%d",
+            token,g_pauseDiagCandidate?1:0);
         Log(L"SR_PAUSE_AUTO_REJECT token=%hs reason=NO_CONFIRMED_PAUSE",token);
         g_pauseAutoPending[0]=0;PauseAutoAck("rejected",token);return;
     }
@@ -2483,6 +2679,7 @@ static void PauseAutoPoll() {
         g_requestedMode=0;
         g_pauseAutoPending[0]=0;
         PauseAutoAck("already_native",token);
+        MpResolutionTrace(L"PAUSE_REQUEST already_native token=%hs",token);
         Log(L"SR_PAUSE_AUTO_NATIVE_ALREADY_ALLOCATED token=%hs",token);
         return;
     }
@@ -2497,6 +2694,8 @@ static void PauseAutoPoll() {
     g_requestedMode=0; // DLAA: native 1920x1080 on next engine reconstruction.
     g_pauseAutoPending[0]=0;
     PauseAutoAck("native",token);
+    MpResolutionTrace(L"PAUSE_REQUEST armed_native token=%hs previous=%ls",
+        token,ModeName(g_srStartupMode));
     Log(L"SR_PAUSE_AUTO_ARMED token=%hs allocated=%ls requested=DLAA verified_pause=1 saved_settings_unchanged=1",
         token,ModeName(g_srStartupMode));
 }
@@ -2852,7 +3051,7 @@ static void ApplyNativeUiRasterIfNeeded(ID3D11DeviceContext* ctx, const wchar_t*
     const bool inside = InterlockedCompareExchange(&g_srFrameInside,0,0)!=0;
     const bool outside = !inside;
     const bool matchGeneric = isGeneric01 && g_srUiRasterGeneric01 && g_srNativeGeneric01OptIn;
-    const bool matchOutside = outside && g_srUiRasterOutside;
+    const bool matchOutside = outside && g_srUiRasterOutside && namedInside;
     const bool matchOther = inside && !isGeneric01 && g_srUiRasterInsideOther &&
         (!g_srUiRasterNamedInsideOnly || namedInside);
     if (!matchGeneric && !matchOutside && !matchOther) {
@@ -2866,9 +3065,14 @@ static void ApplyNativeUiRasterIfNeeded(ID3D11DeviceContext* ctx, const wchar_t*
         static_cast<FLOAT>(g_srDisplayStartupH),0.f,1.f};
     ctx->RSSetViewports(1,&native);
     if (g_srUiRasterScissor) {
-        const D3D11_RECT full{0,0,static_cast<LONG>(g_srDisplayStartupW),
-            static_cast<LONG>(g_srDisplayStartupH)};
-        ctx->RSSetScissorRects(1,&full);
+        D3D11_RECT before{}; UINT count=1;
+        ctx->RSGetScissorRects(&count,&before);
+        if(count==1 && before.left==0 && before.top==0 &&
+           before.right==LONG(g_srStartupW) && before.bottom==LONG(g_srStartupH)) {
+            const D3D11_RECT full{0,0,LONG(g_srDisplayStartupW),
+                LONG(g_srDisplayStartupH)};
+            ctx->RSSetScissorRects(1,&full);
+        }
     }
     g_srUiRasterReentry=false;
     const unsigned long long total=++g_srUiRasterCorrections;
@@ -2917,14 +3121,338 @@ static ID3D11RenderTargetView* PauseSidecarSelectTarget(ID3D11DeviceContext* ctx
     return side.rtv;
 }
 
+// rc24: preserve the engine's complete base-Z -> temp_zb snapshot handoff.
+// The upstream 3DSS implementation copies the base Z resource before the
+// reticle phase. CopyResource cannot transfer a display-size surface into a
+// smaller temp_zb. Discover that exact operation, then route the ORIGINAL
+// base-Z producers/consumers to a scene-size peer. No per-draw depth/stencil
+// state edits, no fake lens replay, no guessed native engine offsets.
+using Microsoft::WRL::ComPtr;
+using MpClearDsvFn=void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*,ID3D11DepthStencilView*,UINT,FLOAT,UINT8);
+using MpOmUavFn=void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*,UINT,ID3D11RenderTargetView* const*,ID3D11DepthStencilView*,UINT,UINT,ID3D11UnorderedAccessView* const*,const UINT*);
+static MpClearDsvFn g_mpOriginalClearDsv=nullptr;
+static MpOmUavFn g_mpOriginalOmUav=nullptr;
+static bool g_mpSceneHandoffHooksReady=false;
+struct MpSceneDepthBank {
+    LONG64 generation=-1;
+    ComPtr<ID3D11Resource> native;
+    ComPtr<ID3D11Texture2D> scene;
+    ComPtr<ID3D11DepthStencilView> views[4];
+    ComPtr<ID3D11ShaderResourceView> depthSrv,stencilSrv; // GAMMA only
+    bool sampleable=false;
+    bool sawMismatch=false;
+    bool lastBaseBindLow=false;
+    UINT clearMask=0;
+    LONG64 lastLowWorld=-1;
+    LONG64 lastSnapshotWorld=-1;
+    unsigned binds=0, snapshots=0, clears=0, misses=0;
+    void Reset(LONG64 gen) {
+        for(auto& view:views)view.Reset();
+        depthSrv.Reset();stencilSrv.Reset();sampleable=false;
+        scene.Reset();native.Reset();generation=gen;sawMismatch=false;
+        lastBaseBindLow=false;clearMask=0;lastLowWorld=-1;lastSnapshotWorld=-1;
+        binds=snapshots=clears=misses=0;
+    }
+};
+static MpSceneDepthBank g_mpSceneDepth;
+// Both verified adapters use the same rc24 copy contract. Only their
+// renderer identity, frame generation, dimensions and original D3D hooks differ.
+struct SceneHandoffProfile {
+    unsigned w,h,displayW,displayH;
+    LONG64 generation,world;
+    void* renderer;
+    bool eligible,inside,reducedGlobals;
+};
+static SceneHandoffProfile GammaSceneHandoffProfile();
+static ID3D11Texture2D* GammaSceneHandoffTexture(void* renderer,uintptr_t slot);
+static bool GammaSceneHandoffSpatialReady();
+static void GammaSceneHandoffSpatialTarget(ID3D11DeviceContext* ctx,ID3D11RenderTargetView* target,
+    const D3D11_VIEWPORT& vp);
+static void GammaSceneHandoffSpatialDraw(ID3D11DeviceContext* ctx,ID3D11ShaderResourceView* input);
+static SceneHandoffProfile GetSceneHandoffProfile() {
+    if(g_gammaNativeTrialActive)return GammaSceneHandoffProfile();
+    return {g_srStartupW,g_srStartupH,g_srDisplayStartupW,g_srDisplayStartupH,
+        InterlockedCompareExchange64(&g_srTransitionGeneration,0,0),g_srFrameHooks,
+        reinterpret_cast<void*>(g_srLatestCompletedRenderer),
+        g_srScaleReady && g_srConstructorSawAll && g_srStartupMode!=0,
+        InterlockedCompareExchange(&g_srFrameInside,0,0)!=0 &&
+            !InterlockedCompareExchange(&g_srMenuFrameInside,0,0),
+        InterlockedCompareExchange(&g_srGlobalsReduced,0,0)!=0};
+}
+static ID3D11Texture2D* SceneHandoffTexture(void* renderer,uintptr_t slot) {
+    return g_gammaNativeTrialActive?GammaSceneHandoffTexture(renderer,slot):GetMpTextureFromSlot(renderer,slot);
+}
+static bool MpSceneHandoffThread(ID3D11DeviceContext* ctx,SceneHandoffProfile* out=nullptr) {
+    if(!g_mpSceneHandoffHooksReady || !ctx || ctx!=g_ngxContext ||
+       GetCurrentThreadId()!=g_renderTid || t_mpLateEvaluating ||
+       (!g_gammaNativeTrialActive && InterlockedCompareExchange(&g_srConstructorBusy,0,0)))return false;
+    const auto p=GetSceneHandoffProfile();
+    if(g_mpSceneDepth.generation!=p.generation)g_mpSceneDepth.Reset(p.generation);
+    if(out)*out=p;
+    return p.eligible && p.renderer && p.w && p.h && p.w<p.displayW && p.h<p.displayH;
+}
+static bool MpSceneHandoffWorld(ID3D11DeviceContext* ctx,SceneHandoffProfile* out=nullptr) {
+    SceneHandoffProfile p{};
+    if(!MpSceneHandoffThread(ctx,&p) || !p.inside)return false;
+    if(out)*out=p;
+    return true;
+}
+// GAMMA's authenticated base depth is R24G8_TYPELESS with both DSV and SRV
+// binds. A scene-size peer must preserve BOTH kinds of access. The MP bank
+// remains DSV-only, and no GAMMA SRV hooks are installed in MP.
+static constexpr UINT kGammaDepthSrvStages=6;
+static constexpr UINT kGammaDepthSrvSlots=D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
+static PSSetShaderResourcesFn g_gammaDepthSrvOriginal[kGammaDepthSrvStages]{};
+static bool g_gammaDepthSrvHooksReady=false;
+static thread_local bool t_gammaDepthSrvWorld=false,t_gammaDepthSrvScene=false;
+static thread_local bool t_gammaDepthSrvIsolated=false;
+struct GammaDepthSrvIsolation {
+    bool old=t_gammaDepthSrvIsolated;
+    GammaDepthSrvIsolation(){t_gammaDepthSrvIsolated=true;}
+    ~GammaDepthSrvIsolation(){t_gammaDepthSrvIsolated=old;}
+};
+struct GammaDepthSrvBinding {
+    ComPtr<ID3D11ShaderResourceView> original;
+    ComPtr<ID3D11ShaderResourceView> peer; // retained until original binding is restored
+};
+static GammaDepthSrvBinding g_gammaDepthSrvBindings[kGammaDepthSrvStages][kGammaDepthSrvSlots];
+static unsigned g_gammaDepthSrvMaps=0;
+static bool GammaDepthSrvContext(ID3D11DeviceContext* ctx) {
+    return g_gammaNativeTrialActive && g_gammaDepthSrvHooksReady && ctx && ctx==g_ngxContext &&
+        GetCurrentThreadId()==g_renderTid && !t_mpLateEvaluating && !t_gammaDepthSrvIsolated;
+}
+static void GammaDepthSrvGet(ID3D11DeviceContext* ctx,UINT stage,UINT start,UINT count,ID3D11ShaderResourceView** out) {
+    switch(stage) {
+        case 0:ctx->PSGetShaderResources(start,count,out);break;
+        case 1:ctx->VSGetShaderResources(start,count,out);break;
+        case 2:ctx->GSGetShaderResources(start,count,out);break;
+        case 3:ctx->HSGetShaderResources(start,count,out);break;
+        case 4:ctx->DSGetShaderResources(start,count,out);break;
+        case 5:ctx->CSGetShaderResources(start,count,out);break;
+    }
+}
+static ID3D11ShaderResourceView* GammaDepthSrvPeer(ID3D11ShaderResourceView* original) {
+    if(!original || !g_mpSceneDepth.sampleable || !g_mpSceneDepth.native)return nullptr;
+    ComPtr<ID3D11Resource> resource;original->GetResource(resource.GetAddressOf());
+    if(resource.Get()!=g_mpSceneDepth.native.Get())return nullptr;
+    D3D11_SHADER_RESOURCE_VIEW_DESC d{};original->GetDesc(&d);
+    if(d.ViewDimension!=D3D11_SRV_DIMENSION_TEXTURE2D || d.Texture2D.MostDetailedMip!=0 ||
+       (d.Texture2D.MipLevels!=1 && d.Texture2D.MipLevels!=UINT(-1)))return nullptr;
+    if(d.Format==DXGI_FORMAT_R24_UNORM_X8_TYPELESS)return g_mpSceneDepth.depthSrv.Get();
+    if(d.Format==DXGI_FORMAT_X24_TYPELESS_G8_UINT)return g_mpSceneDepth.stencilSrv.Get();
+    return nullptr;
+}
+static void GammaDepthSrvApply(ID3D11DeviceContext* ctx,UINT stage,UINT start,UINT count,
+    ID3D11ShaderResourceView* const* views) {
+    auto original=g_gammaDepthSrvOriginal[stage];
+    if(!original)return;
+    if(!GammaDepthSrvContext(ctx) || !t_gammaDepthSrvWorld || !t_gammaDepthSrvScene ||
+       !g_mpSceneDepth.sampleable || !views || start>=kGammaDepthSrvSlots || count>kGammaDepthSrvSlots-start) {
+        original(ctx,start,count,views);return;
+    }
+    const auto p=GetSceneHandoffProfile();
+    if(!p.eligible || !p.inside || p.generation!=g_mpSceneDepth.generation) {
+        original(ctx,start,count,views);return;
+    }
+    ID3D11ShaderResourceView* remapped[kGammaDepthSrvSlots]{};
+    bool changed=false;
+    for(UINT i=0;i<count;++i) {
+        auto& saved=g_gammaDepthSrvBindings[stage][start+i];
+        auto* peer=GammaDepthSrvPeer(views[i]);
+        if(peer)saved.original=views[i];else saved.original.Reset();
+        saved.peer=peer;
+        remapped[i]=peer?peer:views[i];changed|=peer!=nullptr;
+        if(peer) {
+            const unsigned n=++g_gammaDepthSrvMaps;
+            if(n<=8 || n%600==0)MpResolutionTrace(L"GAMMA_SCENE_DEPTH_SRV frame=%u n=%u stage=%u slot=%u native=%p peer=%p",ReadEngineFrame(),n,stage,start+i,views[i],peer);
+        }
+    }
+    original(ctx,start,count,changed?remapped:views);
+}
+// Remap existing bindings as well as subsequent setter calls: the engine may
+// cache SRVs across frames. Restore only still-bound peers, never a newer game
+// binding or a slot D3D11 nulled because of a read/write hazard.
+static void GammaDepthSrvScan(ID3D11DeviceContext* ctx) {
+    for(UINT stage=0;stage<kGammaDepthSrvStages;++stage) {
+        ID3D11ShaderResourceView* views[kGammaDepthSrvSlots]{};
+        GammaDepthSrvGet(ctx,stage,0,kGammaDepthSrvSlots,views);
+        for(UINT slot=0;slot<kGammaDepthSrvSlots;++slot) {
+            if(GammaDepthSrvPeer(views[slot]))GammaDepthSrvApply(ctx,stage,slot,1,&views[slot]);
+            if(views[slot])views[slot]->Release();
+        }
+    }
+}
+static void GammaDepthSrvRestore(ID3D11DeviceContext* ctx) {
+    for(UINT stage=0;stage<kGammaDepthSrvStages;++stage)for(UINT slot=0;slot<kGammaDepthSrvSlots;++slot) {
+        auto& saved=g_gammaDepthSrvBindings[stage][slot];
+        if(!saved.original)continue;
+        ComPtr<ID3D11ShaderResourceView> current;
+        GammaDepthSrvGet(ctx,stage,slot,1,current.GetAddressOf());
+        if(current.Get()==saved.peer.Get()) {
+            auto* original=saved.original.Get();
+            g_gammaDepthSrvOriginal[stage](ctx,slot,1,&original);
+        }
+        saved.original.Reset();saved.peer.Reset();
+    }
+}
+static void GammaDepthSrvDomain(ID3D11DeviceContext* ctx,bool scene) {
+    if(!GammaDepthSrvContext(ctx) || !t_gammaDepthSrvWorld || t_gammaDepthSrvScene==scene)return;
+    if(!scene)GammaDepthSrvRestore(ctx);
+    t_gammaDepthSrvScene=scene;
+    if(scene)GammaDepthSrvScan(ctx);
+}
+static void GammaDepthSrvWorldBegin(ID3D11DeviceContext* ctx) {
+    if(!GammaDepthSrvContext(ctx) || !g_mpSceneDepth.sampleable || !g_mpSceneDepth.scene)return;
+    SceneHandoffProfile p{};
+    if(!MpSceneHandoffWorld(ctx,&p) || !g_mpSceneDepth.sampleable || !g_mpSceneDepth.scene)return;
+    t_gammaDepthSrvWorld=true;t_gammaDepthSrvScene=false;
+    GammaDepthSrvDomain(ctx,true);
+}
+static void GammaDepthSrvWorldEnd(ID3D11DeviceContext* ctx) {
+    if(!t_gammaDepthSrvWorld)return;
+    if(ctx && ctx==g_ngxContext && GetCurrentThreadId()==g_renderTid)GammaDepthSrvRestore(ctx);
+    else for(auto& stage:g_gammaDepthSrvBindings)for(auto& saved:stage){saved.original.Reset();saved.peer.Reset();}
+    t_gammaDepthSrvWorld=false;t_gammaDepthSrvScene=false;
+}
+static bool GammaDepthSrvMakeViews(ID3D11Texture2D* texture) {
+    if(!texture || !g_gammaDepthSrvHooksReady)return false;
+    D3D11_SHADER_RESOURCE_VIEW_DESC d{};
+    d.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;d.Texture2D.MipLevels=1;
+    d.Format=DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    const HRESULT depthHr=g_ngxDevice->CreateShaderResourceView(texture,&d,g_mpSceneDepth.depthSrv.GetAddressOf());
+    d.Format=DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+    const HRESULT stencilHr=g_ngxDevice->CreateShaderResourceView(texture,&d,g_mpSceneDepth.stencilSrv.GetAddressOf());
+    if(FAILED(depthHr) || FAILED(stencilHr))MpResolutionTrace(L"GAMMA_SCENE_DEPTH_VIEW_FAILED depth=0x%08X stencil=0x%08X",unsigned(depthHr),unsigned(stencilHr));
+    return SUCCEEDED(depthHr) && SUCCEEDED(stencilHr);
+}
+template<UINT Stage> static void STDMETHODCALLTYPE GammaDepthSrvHook(ID3D11DeviceContext* ctx,UINT start,UINT count,
+    ID3D11ShaderResourceView* const* views) {GammaDepthSrvApply(ctx,Stage,start,count,views);}
+static void GammaInstallDepthSrvHooks(void** vt) {
+    const unsigned slots[]={8,25,31,59,63,67}; // PS,VS,GS,HS,DS,CS
+    void* detours[]={reinterpret_cast<void*>(&GammaDepthSrvHook<0>),reinterpret_cast<void*>(&GammaDepthSrvHook<1>),
+        reinterpret_cast<void*>(&GammaDepthSrvHook<2>),reinterpret_cast<void*>(&GammaDepthSrvHook<3>),
+        reinterpret_cast<void*>(&GammaDepthSrvHook<4>),reinterpret_cast<void*>(&GammaDepthSrvHook<5>)};
+    bool ready=true;
+    for(UINT i=0;i<kGammaDepthSrvStages;++i) {
+        void* target=vt[slots[i]];
+        MH_STATUS rc=target?MH_CreateHook(target,detours[i],reinterpret_cast<void**>(&g_gammaDepthSrvOriginal[i])):MH_ERROR_NOT_EXECUTABLE;
+        if(rc==MH_OK){rc=MH_EnableHook(target);if(rc!=MH_OK)MH_RemoveHook(target);}
+        if(rc!=MH_OK)ready=false;
+        MpResolutionTrace(L"GAMMA_SCENE_DEPTH_SRV_HOOK slot=%u status=%d installed=%d",slots[i],int(rc),rc==MH_OK?1:0);
+    }
+    g_gammaDepthSrvHooksReady=ready;
+    MpResolutionTrace(L"GAMMA_SCENE_DEPTH_SRV_READY ready=%d stages=6",ready?1:0);
+}
+
+static bool MpSceneGetTex(ID3D11Resource* r,D3D11_TEXTURE2D_DESC& desc) {
+    ComPtr<ID3D11Texture2D> t;
+    if(!r || FAILED(r->QueryInterface(IID_PPV_ARGS(t.GetAddressOf()))) || !t)return false;
+    t->GetDesc(&desc);return true;
+}
+static bool MpSceneOneSurface(const D3D11_TEXTURE2D_DESC& d) {
+    return d.MipLevels==1 && d.ArraySize==1 && d.SampleDesc.Count==1 && d.SampleDesc.Quality==0;
+}
+static bool MpSceneD24(DXGI_FORMAT f) {
+    return f==DXGI_FORMAT_R24G8_TYPELESS || f==DXGI_FORMAT_D24_UNORM_S8_UINT;
+}
+static ID3D11DepthStencilView* MpSceneBankView(UINT flags) {
+    if(flags>=4 || !g_mpSceneDepth.scene || !g_ngxDevice)return nullptr;
+    auto& v=g_mpSceneDepth.views[flags];
+    if(!v) {
+        D3D11_DEPTH_STENCIL_VIEW_DESC d{};
+        d.Format=DXGI_FORMAT_D24_UNORM_S8_UINT;d.ViewDimension=D3D11_DSV_DIMENSION_TEXTURE2D;
+        d.Flags=flags;d.Texture2D.MipSlice=0;
+        if(FAILED(g_ngxDevice->CreateDepthStencilView(g_mpSceneDepth.scene.Get(),&d,v.GetAddressOf())))return nullptr;
+    }
+    return v.Get();
+}
+// Select at the *original* output-merger bind, including depth-only scene
+// passes. Native display targets and unrelated DSVs always keep their original
+// view. All MRT slots and the original depth/stencil state remain untouched.
+static ID3D11DepthStencilView* MpSceneSelectDepth(ID3D11DeviceContext* ctx,UINT count,
+    ID3D11RenderTargetView* const* targets,ID3D11DepthStencilView* depth) {
+    SceneHandoffProfile p{};
+    if(!MpSceneHandoffWorld(ctx,&p) || !g_mpSceneDepth.scene || !depth || count>D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT)return depth;
+    ComPtr<ID3D11Resource> r;depth->GetResource(r.GetAddressOf());
+    if(r.Get()!=g_mpSceneDepth.native.Get())return depth;
+    g_mpSceneDepth.lastBaseBindLow=false;
+    const bool gammaSampleable=g_gammaNativeTrialActive && g_mpSceneDepth.sampleable;
+    // Discovery can happen after the frame's original clear and producers.
+    // A sampleable GAMMA bank starts routing only at the next world entry.
+    if(gammaSampleable && !t_gammaDepthSrvWorld)return depth;
+    const auto keepNative=[&]() {
+        if(gammaSampleable)GammaDepthSrvDomain(ctx,false);
+        return depth;
+    };
+    D3D11_DEPTH_STENCIL_VIEW_DESC dd{};depth->GetDesc(&dd);
+    if(dd.ViewDimension!=D3D11_DSV_DIMENSION_TEXTURE2D || dd.Texture2D.MipSlice!=0 ||
+       dd.Format!=DXGI_FORMAT_D24_UNORM_S8_UINT || dd.Flags>=4)return keepNative();
+    bool hasColor=false;
+    for(UINT i=0;i<count;++i) {
+        if(!targets || !targets[i])continue;
+        hasColor=true;
+        D3D11_RENDER_TARGET_VIEW_DESC vd{};targets[i]->GetDesc(&vd);
+        ComPtr<ID3D11Resource> rt;targets[i]->GetResource(rt.GetAddressOf());
+        D3D11_TEXTURE2D_DESC td{};
+        if(vd.ViewDimension!=D3D11_RTV_DIMENSION_TEXTURE2D || vd.Texture2D.MipSlice!=0 ||
+           !MpSceneGetTex(rt.Get(),td) || !MpSceneOneSurface(td) ||
+           td.Width!=p.w || td.Height!=p.h)return keepNative();
+    }
+    if(!hasColor && !p.reducedGlobals)return keepNative();
+    auto* selected=MpSceneBankView(dd.Flags);
+    if(!selected)return keepNative();
+    if(gammaSampleable)GammaDepthSrvDomain(ctx,true);
+    return selected;
+}
+static void MpSceneDepthBound(ID3D11DeviceContext* ctx,ID3D11DepthStencilView* original,ID3D11DepthStencilView* selected) {
+    if(!selected || selected==original)return;
+    ComPtr<ID3D11DepthStencilView> actual;ctx->OMGetRenderTargets(0,nullptr,actual.GetAddressOf());
+    if(actual.Get()!=selected) {
+        g_mpSceneDepth.lastBaseBindLow=false;
+        if(++g_mpSceneDepth.misses<=8)MpResolutionTrace(L"MP_SCENE_BASE_BIND_MISS frame=%u",ReadEngineFrame());
+        return;
+    }
+    const auto p=GetSceneHandoffProfile();
+    g_mpSceneDepth.lastBaseBindLow=true;g_mpSceneDepth.lastLowWorld=p.world;
+    const unsigned n=++g_mpSceneDepth.binds;
+    if(n<=4 || n%2400==0)MpResolutionTrace(L"MP_SCENE_BASE_BOUND frame=%u n=%u scene=%ux%u original_state=1 verified=1",ReadEngineFrame(),n,p.w,p.h);
+}
+static void STDMETHODCALLTYPE MpSceneOmUav(ID3D11DeviceContext* ctx,UINT count,
+    ID3D11RenderTargetView* const* targets,ID3D11DepthStencilView* depth,UINT start,UINT uavCount,
+    ID3D11UnorderedAccessView* const* uavs,const UINT* initialCounts) {
+    // KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL retains the already selected peer.
+    auto* selected=count==D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL?depth:MpSceneSelectDepth(ctx,count,targets,depth);
+    g_mpOriginalOmUav(ctx,count,targets,selected,start,uavCount,uavs,initialCounts);
+    MpSceneDepthBound(ctx,depth,selected);
+}
+static void STDMETHODCALLTYPE MpSceneClearDsv(ID3D11DeviceContext* ctx,ID3D11DepthStencilView* depth,UINT flags,FLOAT z,UINT8 stencil) {
+    g_mpOriginalClearDsv(ctx,depth,flags,z,stencil);
+    if(!depth || !MpSceneHandoffThread(ctx) || !g_mpSceneDepth.scene)return;
+    ComPtr<ID3D11Resource> r;depth->GetResource(r.GetAddressOf());
+    if(r.Get()==g_mpSceneDepth.native.Get()) {
+        auto* peer=MpSceneBankView(0);if(!peer)return;
+        // The game owns the clear values and timing. Mirror its clear rather
+        // than inventing depth/stencil values or clearing before individual draws.
+        g_mpOriginalClearDsv(ctx,peer,flags,z,stencil);
+    } else if(r.Get()!=static_cast<ID3D11Resource*>(g_mpSceneDepth.scene.Get()))return;
+    g_mpSceneDepth.clearMask|=flags&(D3D11_CLEAR_DEPTH|D3D11_CLEAR_STENCIL);
+    const unsigned n=++g_mpSceneDepth.clears;
+    if(n<=4)MpResolutionTrace(L"MP_SCENE_BASE_CLEAR frame=%u flags=%u accumulated=%u original_values=1",ReadEngineFrame(),flags,g_mpSceneDepth.clearMask);
+}
+
 static void STDMETHODCALLTYPE HookOMSetRenderTargets(ID3D11DeviceContext* ctx,UINT count,
     ID3D11RenderTargetView* const* targets,ID3D11DepthStencilView* depth) {
+    if(t_mpLateEvaluating) {if(g_originalOMSetRenderTargets) g_originalOMSetRenderTargets(ctx,count,targets,depth);return;}
     V083HotHookScope v083Hot(kV083OmTargets);
     PauseDiagTraceOM(ctx,count,targets,_ReturnAddress());
     ID3D11RenderTargetView* const sidecar=PauseSidecarSelectTarget(ctx,count,targets,_ReturnAddress());
     if (g_originalOMSetRenderTargets) {
         if (sidecar) g_originalOMSetRenderTargets(ctx,1,&sidecar,depth);
-        else g_originalOMSetRenderTargets(ctx,count,targets,depth);
+        else {
+            auto* selected=MpSceneSelectDepth(ctx,count,targets,depth);
+            g_originalOMSetRenderTargets(ctx,count,targets,selected);
+            MpSceneDepthBound(ctx,depth,selected);
+        }
     }
     if (!g_srUiRasterReentry) ApplyNativeUiRasterIfNeeded(ctx,L"OM_BIND",_ReturnAddress());
     if (g_srMenuActivityDiagEnabled && ctx==g_ngxContext)
@@ -2942,6 +3470,7 @@ static void STDMETHODCALLTYPE HookOMSetRenderTargets(ID3D11DeviceContext* ctx,UI
         TraceUIPassState(ctx,L"OM_BIND",_ReturnAddress());
 }
 static void STDMETHODCALLTYPE HookRSSetViewports(ID3D11DeviceContext* ctx,UINT count,const D3D11_VIEWPORT* vps) {
+    if(t_mpLateEvaluating) {if(g_originalRSSetViewports) g_originalRSSetViewports(ctx,count,vps);return;}
     V083HotHookScope v083Hot(kV083RsViewports);
     if (g_originalRSSetViewports) g_originalRSSetViewports(ctx,count,vps);
     if (!g_srUiRasterReentry) ApplyNativeUiRasterIfNeeded(ctx,L"RS_VIEWPORT",_ReturnAddress());
@@ -3045,7 +3574,7 @@ static SrPauseSidecarSavedInputs PauseSidecarCompositeBegin(ID3D11DeviceContext*
     void* caller,UINT indexCount) {
     SrPauseSidecarSavedInputs saved{};
     if (!PauseSidecarGuard(ctx) || indexCount!=6 ||
-        PauseSidecarCallerRva(caller)!=0x2C2710 ||
+        PauseSidecarCallerRva(caller)!=g_mpPauseCompositeCallerRva ||
         !g_srPauseSidecar[0].srv || !g_srPauseSidecar[1].srv ||
         g_srPauseSidecar[0].touchedFrame!=g_srFrameHooks ||
         g_srPauseSidecar[1].touchedFrame!=g_srFrameHooks) return saved;
@@ -3092,8 +3621,481 @@ static void PauseSidecarCompositeEnd(ID3D11DeviceContext* ctx,SrPauseSidecarSave
     for(auto& v:saved.views)if(v){v->Release();v=nullptr;}
 }
 
+// Verify the *current draw* actually samples the NGX handoff texture.
+// A six-index call inside the renderer is not proof of final presentation:
+// HUD/UI quads can share that geometry and the DXGI backbuffer.
+// This check is deliberately limited to saved, validated handoff slots.
+// Keep all references released and never mutate the game's bindings.
+static bool MpDrawConsumesNgxHandoff(ID3D11DeviceContext* ctx) {
+    if (!ctx || ctx!=g_ngxContext || !g_handoffResultReadyThisFrame ||
+        !g_handoffView || !g_handoffSavedCount || !g_handoffBindingsThisFrame)
+        return false;
+    for (unsigned i=0; i<g_handoffSavedCount; ++i) {
+        const auto& binding=g_handoffSaved[i];
+        if (binding.slot>=D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT ||
+            binding.substituted!=g_handoffView) continue;
+        ID3D11ShaderResourceView* currentlyBound=nullptr;
+        ctx->PSGetShaderResources(binding.slot,1,&currentlyBound);
+        const bool matched=currentlyBound==binding.substituted;
+        if(currentlyBound)currentlyBound->Release();
+        if(matched)return true;
+    }
+    return false;
+}
+
+// v0.92.0-rc6: Reduced-resolution MP images must not replace shader inputs
+// belonging to the intermediate postprocessing chain. Reuse GAMMA's proven
+// draw-scoped handoff principle: verify the EXACT swapchain output and its
+// primary scene SRV (t1) immediately before DrawIndexed, bind the native NGX
+// texture for that one draw, and restore the game's original binding after it.
+// No device/resource ownership changes, shader recompiles, scope-mod edits,
+// arbitrary native RT matches, or frame-wide raster writes.
+// Read-only proof shared by the legacy and late-evaluate paths. The returned
+// view owns a reference; the caller must release it.
+static ID3D11ShaderResourceView* MpAcquireFinalSceneView(ID3D11DeviceContext* ctx,
+    UINT indices, D3D11_SHADER_RESOURCE_VIEW_DESC& desc) {
+    if(!g_srScaleReady || g_activeMode==0 || !ctx || ctx!=g_ngxContext ||
+       indices!=6 || !t_mpInsideEngineComposite || t_mpLateEvaluating ||
+       !InterlockedCompareExchange(&g_insideGameComposite,0,0) ||
+       GetCurrentThreadId()!=g_renderTid || !g_handoffSceneColor ||
+       !g_ngxDevice || !g_psSetHookInstalled || !g_originalPSSetShaderResources ||
+       g_handoffSavedCount || g_handoffBindingsThisFrame) return nullptr;
+
+    ID3D11RenderTargetView* rtv=nullptr;
+    ctx->OMGetRenderTargets(1,&rtv,nullptr);
+    if(!rtv)return nullptr;
+    ID3D11Resource* output=nullptr;
+    rtv->GetResource(&output);
+    rtv->Release();
+    if(!output)return nullptr;
+    ID3D11Texture2D* outputTex=nullptr;
+    const bool textureOk=SUCCEEDED(output->QueryInterface(
+        __uuidof(ID3D11Texture2D),reinterpret_cast<void**>(&outputTex))) && outputTex;
+    output->Release();
+    if(!textureOk)return nullptr;
+    D3D11_TEXTURE2D_DESC outputDesc{};
+    outputTex->GetDesc(&outputDesc);
+    bool backbuffer=false;
+    if(outputDesc.Width==g_srDisplayStartupW &&
+       outputDesc.Height==g_srDisplayStartupH &&
+       outputDesc.Width==g_displayWidth &&
+       outputDesc.Height==g_displayHeight &&
+       outputDesc.SampleDesc.Count==1 &&
+       (outputDesc.BindFlags&D3D11_BIND_RENDER_TARGET)) {
+        IDXGIResource* dxgi=nullptr;
+        if(SUCCEEDED(outputTex->QueryInterface(__uuidof(IDXGIResource),
+              reinterpret_cast<void**>(&dxgi))) && dxgi) {
+            DXGI_USAGE usage=0;
+            backbuffer=SUCCEEDED(dxgi->GetUsage(&usage)) &&
+                       (usage&DXGI_USAGE_BACK_BUFFER)!=0;
+            dxgi->Release();
+        }
+    }
+    outputTex->Release();
+    if(!backbuffer)return nullptr;
+
+    ID3D11ShaderResourceView* original=nullptr;
+    ctx->PSGetShaderResources(1,1,&original);
+    if(!original)return nullptr;
+    ID3D11Resource* source=nullptr;
+    original->GetResource(&source);
+    const bool sourceOk=source==static_cast<ID3D11Resource*>(g_handoffSceneColor);
+    if(source)source->Release();
+    if(!sourceOk){original->Release();return nullptr;}
+    original->GetDesc(&desc);
+    if(desc.ViewDimension!=D3D11_SRV_DIMENSION_TEXTURE2D ||
+       desc.Texture2D.MostDetailedMip!=0 || desc.Texture2D.MipLevels!=1 ||
+       (desc.Format!=DXGI_FORMAT_R8G8B8A8_UNORM &&
+        desc.Format!=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)) {
+        original->Release();return nullptr;
+    }
+    return original;
+}
+
+static bool MpBindNgxAtFinalDraw(ID3D11DeviceContext* ctx,UINT indices) {
+    if(!g_handoffResultReadyThisFrame || !g_handoffPresentedTexture) return false;
+    D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
+    ID3D11ShaderResourceView* original=MpAcquireFinalSceneView(ctx,indices,desc);
+    if(!original) return false;
+    // rc9: no experimental original-final bypass. rc8 proved the scope defect
+    // persists with the original scene SRV at the final presentation draw.
+    if(!g_handoffView || g_handoffViewTexture!=g_handoffPresentedTexture ||
+       !g_handoffViewDescValid ||
+       std::memcmp(&g_handoffViewDesc,&desc,sizeof(desc))!=0) {
+        ID3D11ShaderResourceView* candidate=nullptr;
+        const HRESULT hr=g_ngxDevice->CreateShaderResourceView(
+            g_handoffPresentedTexture,&desc,&candidate);
+        if(FAILED(hr) || !candidate){
+            MpResolutionTrace(L"MP_FINAL_SRV_CREATE_FAILED frame=%u hr=0x%08X format=%u device=0x%08X",
+                ReadEngineFrame(),static_cast<unsigned>(hr),static_cast<unsigned>(desc.Format),
+                static_cast<unsigned>(g_ngxDevice->GetDeviceRemovedReason()));
+            original->Release();return false;
+        }
+        if(g_handoffView)g_handoffView->Release();
+        g_handoffView=candidate;
+        g_handoffViewTexture=g_handoffPresentedTexture;
+        g_handoffViewDesc=desc;
+        g_handoffViewDescValid=true;
+    }
+    // Preserve the PSGet-owned original reference. Saved binding cleanup is
+    // exactly the same as the existing end-of-composite restoration path.
+    g_handoffSaved[0].slot=1;
+    g_handoffSaved[0].original=original;
+    g_handoffSaved[0].substituted=g_handoffView;
+    g_handoffView->AddRef();
+    g_handoffSavedCount=1;
+    // rc13: the captured final PP shader has identical scene resources in
+    // t0 and t1. Never leave one alias low-res if this experiment is enabled.
+    // Require the exact same view descriptor and resource; do not touch t2.
+    bool paired=false;
+    if(g_mpScopeExperiment==1 || g_mpReplayApplied) {
+        ID3D11ShaderResourceView* alias=nullptr;
+        ctx->PSGetShaderResources(0,1,&alias);
+        if(alias) {
+            ID3D11Resource* resource=nullptr;
+            D3D11_SHADER_RESOURCE_VIEW_DESC aliasDesc{};
+            alias->GetResource(&resource);alias->GetDesc(&aliasDesc);
+            if(resource==static_cast<ID3D11Resource*>(g_handoffSceneColor) &&
+               std::memcmp(&aliasDesc,&desc,sizeof(desc))==0) {
+                g_handoffSaved[1].slot=0;
+                g_handoffSaved[1].original=alias;
+                g_handoffSaved[1].substituted=g_handoffView;
+                g_handoffView->AddRef();g_handoffSavedCount=2;paired=true;
+            } else alias->Release();
+            if(resource)resource->Release();
+        }
+        if(paired) {
+            ID3D11ShaderResourceView* pair[2]={g_handoffView,g_handoffView};
+            g_originalPSSetShaderResources(ctx,0,2,pair);
+        } else g_originalPSSetShaderResources(ctx,1,1,&g_handoffView);
+    } else g_originalPSSetShaderResources(ctx,1,1,&g_handoffView);
+    ID3D11ShaderResourceView* bound=nullptr;
+    ctx->PSGetShaderResources(1,1,&bound);
+    bool applied=bound==g_handoffView;
+    if(bound)bound->Release();
+    if(paired) {
+        ID3D11ShaderResourceView* first=nullptr;
+        ctx->PSGetShaderResources(0,1,&first);
+        applied=applied && first==g_handoffView;
+        if(first)first->Release();
+    }
+    if(!applied) {
+        // No original draw or engine call has happened since the paired bind.
+        // Roll back both slots even if a failed bind left one slot null.
+        if(paired) {
+            ID3D11ShaderResourceView* prior[2]={g_handoffSaved[1].original,g_handoffSaved[0].original};
+            g_originalPSSetShaderResources(ctx,0,2,prior);
+        }
+        MpResolutionTrace(L"MP_FINAL_SRV_BIND_MISS frame=%u device=0x%08X",ReadEngineFrame(),
+            static_cast<unsigned>(g_ngxDevice->GetDeviceRemovedReason()));
+        RestoreCompositeShaderBindings();return false;
+    }
+    ++g_handoffBindingsThisFrame;
+    ++g_handoffTotalBindings;
+    if((g_mpScopeExperiment==6 || g_mpScopeExperiment==7) && (g_handoffTotalBindings<=8 || g_handoffTotalBindings%120==0))
+        MpResolutionTrace(L"MP_SCOPE_SHADER_HANDOFF frame=%u replay_applied=%d paired=%d texture=%p view=%p verified_bound=1",ReadEngineFrame(),g_mpReplayApplied?1:0,paired?1:0,g_handoffPresentedTexture,g_handoffView);
+    if(g_mpScopeExperiment==1 && (g_handoffTotalBindings<=8 || g_handoffTotalBindings%120==0))
+        MpResolutionTrace(L"MP_SCOPE_ALIAS frame=%u paired=%d slots=%u original_draw=1",
+            ReadEngineFrame(),paired?1:0,g_handoffSavedCount);
+    if(g_scopeProbeEnabled && g_handoffTotalBindings%120==0)
+        MpResolutionTrace(L"SCOPE_HANDOFF adapter=MP replacement=1 slot=1 "
+                          L"mode=2 count=%llu scope=DXGI_FINAL_DRAW_ONLY",
+                          g_handoffTotalBindings);
+    if(g_handoffTotalBindings<=8 || g_handoffTotalBindings%1200==0)
+        MpResolutionTrace(L"MP_POSTFX_FINAL_HANDOFF frame=%u "
+                          L"input_scene_preserved_until_backbuffer=1 "
+                          L"output=%ux%u slot=1 draw_scoped=1 count=%llu",
+                          ReadEngineFrame(),g_displayWidth,g_displayHeight,
+                          g_handoffTotalBindings);
+    return true;
+}
+
+// MP final-composite draw-scoped output raster. Borrow GAMMA's proven
+// backbuffer ownership/dimension validation without touching GAMMA's adapter.
+// The old unconditional BEFORE/AFTER_COMPOSITE correction could overwrite a
+// viewport selected for a *different* output target, or leave state in place
+// after the composite. This routine changes state only for a six-index draw
+// into an actual DXGI backbuffer whose size matches NGX's output contract.
+struct MpScopedBackbufferRaster {
+    bool changed=false;
+    bool scissorChanged=false;
+    D3D11_VIEWPORT viewport{};
+    UINT scissorCount=0;
+    D3D11_RECT scissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+};
+static MpScopedBackbufferRaster MpBeginBackbufferRaster(ID3D11DeviceContext* ctx,UINT indices,void* caller) {
+    MpScopedBackbufferRaster saved{};
+    if(!g_mpScopedBackbufferRaster || !g_srNativeViewportFix ||
+       !g_srScaleReady || !g_srConstructorSawAll || !t_mpInsideEngineComposite ||
+       !ctx || ctx!=g_ngxContext || GetCurrentThreadId()!=g_renderTid ||
+       indices!=6 || !g_srDisplayStartupW || !g_srDisplayStartupH ||
+       !g_srStartupW || !g_srStartupH || !g_originalRSSetViewports) return saved;
+    // Do not resize HUD, minimap or text draws just because they happen to
+    // use a native backbuffer and the same six-index topology as a blit.
+    // Require the authenticated NGX input. No HUD/background draw qualifies.
+    if (!MpDrawConsumesNgxHandoff(ctx)) {
+        static unsigned long long skipped=0;
+        const auto n=++skipped;
+        if(n<=8 || n%600==0) {
+            const auto address=reinterpret_cast<std::uintptr_t>(caller);
+            const auto callerRva=(address>=g_moduleBase && address<g_moduleBase+0x2000000)
+                ?address-g_moduleBase:0;
+            MpResolutionTrace(L"OUTPUT_RASTER_SKIP_NON_NGX_DRAW n=%llu indices=%u caller_rva=0x%llX",
+                n,indices,static_cast<unsigned long long>(callerRva));
+        }
+        return saved;
+    }
+    ID3D11RenderTargetView* rtv=nullptr;
+    ctx->OMGetRenderTargets(1,&rtv,nullptr);
+    if(!rtv)return saved;
+    ID3D11Resource* resource=nullptr;
+    rtv->GetResource(&resource);
+    rtv->Release();
+    if(!resource)return saved;
+    ID3D11Texture2D* texture=nullptr;
+    const HRESULT q=resource->QueryInterface(__uuidof(ID3D11Texture2D),
+        reinterpret_cast<void**>(&texture));
+    resource->Release();
+    if(FAILED(q)||!texture)return saved;
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    IDXGIResource* dxgi=nullptr;
+    DXGI_USAGE usage=0;
+    const bool backbuffer=SUCCEEDED(texture->QueryInterface(__uuidof(IDXGIResource),
+        reinterpret_cast<void**>(&dxgi))) && dxgi &&
+        SUCCEEDED(dxgi->GetUsage(&usage)) && (usage&DXGI_USAGE_BACK_BUFFER)!=0;
+    if(dxgi)dxgi->Release();
+    texture->Release();
+    const bool verifiedHandoffOutput = !backbuffer && g_mpAllowNativeHandoffTarget &&
+        g_handoffResultReadyThisFrame && g_handoffBindingsThisFrame>0 &&
+        InterlockedCompareExchange(&g_insideGameComposite,0,0)!=0;
+    if(!backbuffer && !verifiedHandoffOutput) {
+        ++g_mpBackbufferSkippedNonBackbuffer;
+        return saved;
+    }
+    if(desc.Width!=g_srDisplayStartupW || desc.Height!=g_srDisplayStartupH ||
+       desc.Width!=g_displayWidth || desc.Height!=g_displayHeight ||
+       desc.SampleDesc.Count!=1 || !(desc.BindFlags&D3D11_BIND_RENDER_TARGET)) {
+        const auto n=++g_mpBackbufferOutputMismatches;
+        if(n<=10 || n%600==0)
+            MpResolutionTrace(L"OUTPUT_MISMATCH surface=%ux%u expected=%ux%u ngx=%ux%u samples=%u n=%llu",
+                desc.Width,desc.Height,g_srDisplayStartupW,g_srDisplayStartupH,
+                g_displayWidth,g_displayHeight,desc.SampleDesc.Count,n);
+        Log(L"SR_MP_BACKBUFFER_CONTRACT_MISMATCH actual=%ux%u "
+                L"expected=%ux%u ngx=%ux%u samples=%u no_raster_mutation=1 occurrences=%llu",
+                desc.Width,desc.Height,g_srDisplayStartupW,g_srDisplayStartupH,
+                g_displayWidth,g_displayHeight,desc.SampleDesc.Count,n);
+        return saved;
+    }
+    UINT vpCount=1;
+    ctx->RSGetViewports(&vpCount,&saved.viewport);
+    if(vpCount!=1 || saved.viewport.TopLeftX!=0.f ||
+       saved.viewport.TopLeftY!=0.f || saved.viewport.MinDepth<0.f ||
+       saved.viewport.MaxDepth>1.f) return saved;
+    if(saved.viewport.Width==float(desc.Width) &&
+       saved.viewport.Height==float(desc.Height)) {
+        ++g_mpBackbufferAlreadyNative;
+        return saved;
+    }
+    if(saved.viewport.Width!=float(g_srStartupW) ||
+       saved.viewport.Height!=float(g_srStartupH)) {
+        const auto n=++g_mpBackbufferOtherViewport;
+        if(n<=10 || n%600==0)
+            MpResolutionTrace(L"OUTPUT_VIEWPORT_UNEXPECTED actual=%.0fx%.0f low=%ux%u output=%ux%u",
+                saved.viewport.Width,saved.viewport.Height,g_srStartupW,g_srStartupH,
+                desc.Width,desc.Height);
+            Log(L"SR_MP_BACKBUFFER_VIEWPORT_REFUSED actual=%.0fx%.0f "
+                L"scene=%ux%u output=%ux%u origin=%.0f,%.0f no_mutation=1 occurrences=%llu",
+                saved.viewport.Width,saved.viewport.Height,g_srStartupW,
+                g_srStartupH,desc.Width,desc.Height,
+                saved.viewport.TopLeftX,saved.viewport.TopLeftY,n);
+        return saved;
+    }
+    saved.scissorCount=D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    ctx->RSGetScissorRects(&saved.scissorCount,saved.scissors);
+    D3D11_VIEWPORT native=saved.viewport;
+    native.Width=float(desc.Width);
+    native.Height=float(desc.Height);
+    g_originalRSSetViewports(ctx,1,&native);
+    if(g_srNativeScissorFix && saved.scissorCount==1 &&
+       saved.scissors[0].left==0 && saved.scissors[0].top==0 &&
+       saved.scissors[0].right==LONG(g_srStartupW) &&
+       saved.scissors[0].bottom==LONG(g_srStartupH)) {
+        const D3D11_RECT full{0,0,LONG(desc.Width),LONG(desc.Height)};
+        ctx->RSSetScissorRects(1,&full);
+        saved.scissorChanged=true;
+    }
+    saved.changed=true;
+    const auto n=++g_mpBackbufferRasterFixes;
+    if(n<=10 || n%600==0) {
+        const auto address=reinterpret_cast<std::uintptr_t>(caller);
+        const auto callerRva=(address>=g_moduleBase && address<g_moduleBase+0x2000000)
+            ?address-g_moduleBase:0;
+        MpResolutionTrace(L"OUTPUT_RASTER_FIX n=%llu scene=%ux%u output=%ux%u target=%ls scissor=%d ngx_srv=1 caller_rva=0x%llX",
+            n,g_srStartupW,g_srStartupH,desc.Width,desc.Height,
+            backbuffer?L"DXGI_BACKBUFFER":L"VERIFIED_HANDOFF_RT",saved.scissorChanged?1:0,
+            static_cast<unsigned long long>(callerRva));
+    }
+        Log(L"SR_MP_BACKBUFFER_RASTER_DRAW begin=%llu low=%ux%u "
+            L"verified_output=%ux%u target=%ls scissor_changed=%d state_restored_after_draw=1",
+            n,g_srStartupW,g_srStartupH,desc.Width,desc.Height,
+            backbuffer?L"DXGI_BACKBUFFER":L"VERIFIED_HANDOFF_NATIVE_RT",
+            saved.scissorChanged?1:0);
+    return saved;
+}
+static void MpEndBackbufferRaster(ID3D11DeviceContext* ctx,const MpScopedBackbufferRaster& saved) {
+    if(!saved.changed || !ctx)return;
+    g_originalRSSetViewports(ctx,1,&saved.viewport);
+    if(saved.scissorChanged && saved.scissorCount)
+        ctx->RSSetScissorRects(saved.scissorCount,saved.scissors);
+    const auto n=++g_mpBackbufferRasterRestores;
+    if(n<=10 || n%600==0)
+        Log(L"SR_MP_BACKBUFFER_RASTER_DRAW restored=%llu viewport=%.0fx%.0f scissor=%d",
+            n,saved.viewport.Width,saved.viewport.Height,saved.scissorChanged?1:0);
+}
+
+// v0.92.0-rc5: instrument the actual scope/postprocessing boundary without
+// guessing shader bytecode, modifying a shader binding, or sampling the GPU.
+// This deliberately samples only every 120th game frame and at most 96
+// qualifying draws, with the entire probe skipped in production builds.
+static void ScopeTraceCandidate(ID3D11DeviceContext* ctx,bool indexed,UINT primitiveCount,
+    void* caller,ID3D11Texture2D* sceneColor,ID3D11Texture2D* scopeTexture) {
+    if(!g_scopeProbeEnabled || !ctx || ctx!=g_ngxContext ||
+       GetCurrentThreadId()!=g_renderTid || primitiveCount>12) return;
+    const unsigned frame=ReadEngineFrame();
+    if(!frame || frame%120!=0) return;
+    static unsigned lastFrame=0, logged=0;
+    if(lastFrame!=frame) { lastFrame=frame; logged=0; }
+    if(logged>=96) return;
+    ID3D11ShaderResourceView* views[8]{};
+    ctx->PSGetShaderResources(0,8,views);
+    UINT sceneMask=0,scopeMask=0;
+    for(UINT i=0;i<8;++i) {
+        if(!views[i])continue;
+        ID3D11Resource* resource=nullptr;
+        views[i]->GetResource(&resource);
+        if(resource) {
+            if(resource==static_cast<ID3D11Resource*>(sceneColor))sceneMask|=(1u<<i);
+            if(resource==static_cast<ID3D11Resource*>(scopeTexture))scopeMask|=(1u<<i);
+            resource->Release();
+        }
+        views[i]->Release();
+    }
+    ID3D11RenderTargetView* targetView=nullptr;
+    ctx->OMGetRenderTargets(1,&targetView,nullptr);
+    ID3D11Resource* output=nullptr;
+    if(targetView) {
+        targetView->GetResource(&output);
+        targetView->Release();
+    }
+    bool targetScope=output && output==static_cast<ID3D11Resource*>(scopeTexture);
+    unsigned outputW=0,outputH=0;
+    bool native=false,swapchain=false;
+    if(output) {
+        ID3D11Texture2D* tex=nullptr;
+        if(SUCCEEDED(output->QueryInterface(__uuidof(ID3D11Texture2D),
+            reinterpret_cast<void**>(&tex))) && tex) {
+            D3D11_TEXTURE2D_DESC d{};
+            tex->GetDesc(&d);
+            outputW=d.Width; outputH=d.Height;
+            native=outputW==g_displayWidth && outputH==g_displayHeight;
+            if(native) {
+                IDXGIResource* dxgi=nullptr;
+                if(SUCCEEDED(tex->QueryInterface(__uuidof(IDXGIResource),
+                    reinterpret_cast<void**>(&dxgi))) && dxgi) {
+                    DXGI_USAGE usage=0;
+                    swapchain=SUCCEEDED(dxgi->GetUsage(&usage)) &&
+                        (usage&DXGI_USAGE_BACK_BUFFER)!=0;
+                    dxgi->Release();
+                }
+            }
+            tex->Release();
+        }
+        output->Release();
+    }
+    // Also track native full-screen draws: the scope texture itself can be a
+    // custom mod-provided image and need not equal the engine's $user$scopeRT.
+    // Include scene-sized full-screen passes as well as native composites.
+    // Thermal and mod-scope inputs may never equal the named scope RT.
+    const bool sceneSized = outputW==g_srStartupW && outputH==g_srStartupH;
+    if(!sceneMask && !scopeMask && !targetScope &&
+       !(primitiveCount==6 && (native || sceneSized)))return;
+    ++logged;
+    ID3D11PixelShader* shader=nullptr;
+    ctx->PSGetShader(&shader,nullptr,nullptr);
+    D3D11_VIEWPORT vp{};UINT vpCount=1;
+    ctx->RSGetViewports(&vpCount,&vp);
+    const uintptr_t ret=reinterpret_cast<uintptr_t>(caller);
+    const uintptr_t base=g_moduleBase ? g_moduleBase : reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    const unsigned long long callerRva=ret>=base && ret-base<0x2000000 ?
+        static_cast<unsigned long long>(ret-base) : 0;
+    MpResolutionTrace(L"SCOPE_DRAW adapter=%ls frame=%u n=%u indexed=%d count=%u "
+        L"caller_rva=0x%llX pixel_shader=%p scene_srv_mask=0x%02X "
+        L"scopeRT_srv_mask=0x%02X target_scopeRT=%d target=%ux%u "
+        L"native=%d backbuffer=%d viewport=%.0fx%.0f "
+        L"ngx_bound=%d",
+        g_gammaNativeTrialActive?L"GAMMA":L"MP",frame,logged,indexed?1:0,
+        primitiveCount,callerRva,shader,sceneMask,scopeMask,targetScope?1:0,
+        outputW,outputH,native?1:0,swapchain?1:0,
+        vpCount==1?vp.Width:0.f,vpCount==1?vp.Height:0.f,
+        (InterlockedCompareExchange(&g_insideGameComposite,0,0)!=0));
+    // rc9: per-draw read-only resource fingerprint. The old SCOPE_DRAW trace
+    // identified PS objects but omitted the textures they actually sampled.
+    // Compare these fingerprints in a *single process* across DLAA and DLSS.
+    // No GPU readback, shader rewrite, resource allocation, or raster mutation.
+    ID3D11ShaderResourceView* shaderViews[16]{};
+    ctx->PSGetShaderResources(0,16,shaderViews);
+    wchar_t inputs[1320]{};
+    size_t used=0;
+    for(UINT slot=0;slot<16;++slot) {
+        ID3D11ShaderResourceView* view=shaderViews[slot];
+        if(!view)continue;
+        ID3D11Resource* resource=nullptr;
+        view->GetResource(&resource);
+        unsigned w=0,h=0,fmt=0;
+        if(resource) {
+            ID3D11Texture2D* texture=nullptr;
+            if(SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D),
+                 reinterpret_cast<void**>(&texture))) && texture) {
+                D3D11_TEXTURE2D_DESC td{};
+                texture->GetDesc(&td);
+                w=td.Width;h=td.Height;fmt=static_cast<unsigned>(td.Format);
+                texture->Release();
+            }
+        }
+        if(used < _countof(inputs)-80) {
+            const int written=swprintf_s(inputs+used,_countof(inputs)-used,
+                L" s%u=%ux%u/f%u@%p",slot,w,h,fmt,resource);
+            if(written>0)used+=static_cast<size_t>(written);
+        }
+        if(resource)resource->Release();
+        view->Release();
+    }
+    if (!g_gammaNativeTrialActive) MpResolutionTrace(L"SCOPE_BINDINGS adapter=%ls frame=%u n=%u allocated=%ls "
+        L"scene=%ux%u output=%ux%u indexed=%d count=%u ps=%p "
+        L"rt=%ux%u viewport=%.0fx%.0f inputs=%ls",
+        g_gammaNativeTrialActive?L"GAMMA":L"MP",frame,logged,
+        ModeName(g_activeMode),
+        g_srStartupW,
+        g_srStartupH,
+        g_displayWidth,g_displayHeight,indexed?1:0,primitiveCount,shader,
+        outputW,outputH,vpCount==1?vp.Width:0.f,
+        vpCount==1?vp.Height:0.f,inputs);
+    if(shader)shader->Release();
+}
+
+static void MpTracePostFxDraw(ID3D11DeviceContext* ctx,void* caller,bool indexed,UINT count);
+static int MpInspectScopeShader(ID3D11DeviceContext* ctx,void* caller,bool indexed,UINT count);
+static void MpCaptureOverlay(ID3D11DeviceContext* ctx,void* caller,UINT count,UINT start,INT base,int identifiedImageSlot,
+    bool indexed=true,bool instanced=false,UINT firstInstance=0);
 static void STDMETHODCALLTYPE HookDraw(ID3D11DeviceContext* ctx,UINT vertexCount,UINT startVertex) {
+    if(t_mpLateEvaluating) { if(g_originalDraw) g_originalDraw(ctx,vertexCount,startVertex); return; }
     V083HotHookScope v083Hot(kV083Draw);
+    ScopeTraceCandidate(ctx,false,vertexCount,_ReturnAddress(),
+        g_uiPassKnownColor,g_uiPassKnownScope);
+    const int scopeImageSlot=MpInspectScopeShader(ctx,_ReturnAddress(),false,vertexCount);
+    if(g_mpScopeExperiment==7 && scopeImageSlot>=0)MpCaptureOverlay(ctx,_ReturnAddress(),vertexCount,startVertex,0,scopeImageSlot,false);
+    MpTracePostFxDraw(ctx,_ReturnAddress(),false,vertexCount);
     PauseDiagTraceDraw(ctx,_ReturnAddress(),false,vertexCount);
     TraceMenuActivitySprite(ctx,_ReturnAddress(),false,vertexCount);
     if(g_uiPassTraceEnabled && InterlockedCompareExchange(&g_uiPassDrawBudget,0,0)>0 &&
@@ -3105,9 +4107,1114 @@ static void STDMETHODCALLTYPE HookDraw(ID3D11DeviceContext* ctx,UINT vertexCount
     if(g_originalDraw) g_originalDraw(ctx,vertexCount,startVertex);
     if(temporary && g_originalRSSetViewports) g_originalRSSetViewports(ctx,1,&saved);
 }
+// Read-only chronological snapshots of fullscreen passes after the verified
+// post-FX anchor. Resource identity links each producer to later consumers.
+struct MpPostFxTraceView {
+    uintptr_t identity=0;
+    UINT w=0,h=0,format=0;
+};
+static MpPostFxTraceView MpDescribePostFxView(ID3D11View* view) {
+    MpPostFxTraceView result{};
+    if(!view)return result;
+    ID3D11Resource* resource=nullptr;
+    view->GetResource(&resource);
+    if(!resource)return result;
+    result.identity=reinterpret_cast<uintptr_t>(resource);
+    ID3D11Texture2D* tex=nullptr;
+    if(SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D),
+        reinterpret_cast<void**>(&tex))) && tex) {
+        D3D11_TEXTURE2D_DESC d{};tex->GetDesc(&d);
+        result.w=d.Width;result.h=d.Height;result.format=static_cast<UINT>(d.Format);
+        tex->Release();
+    }
+    resource->Release();
+    return result;
+}
+static void MpTracePostFxDraw(ID3D11DeviceContext* ctx,void* caller,bool indexed,UINT count) {
+    if(!g_releaseDiagnosticsEnabled || !g_mpPostFxOrderTrace ||
+       t_mpPostFxTraceWorld!=g_srFrameHooks || t_mpPostFxTraceWorld<0 ||
+       !InterlockedCompareExchange(&g_srFrameInside,0,0) ||
+       (t_mpInsideEngineComposite ? t_mpPostFxTraceCompositeSeq>=48 : t_mpPostFxTraceSeq>=96) ||
+       count>12 || !ctx || ctx!=g_ngxContext ||
+       GetCurrentThreadId()!=g_renderTid || t_mpLateEvaluating) return;
+    ID3D11RenderTargetView* rtv=nullptr;
+    ID3D11DepthStencilView* dsv=nullptr;
+    ctx->OMGetRenderTargets(1,&rtv,&dsv);
+    // Depth-only shadow geometry consumed most of rc11's trace budget.
+    // Keep all color-target candidates, including partial-size viewports.
+    if(!rtv) { if(dsv)dsv->Release(); return; }
+    const auto rt=MpDescribePostFxView(rtv),depth=MpDescribePostFxView(dsv);
+    if(rtv)rtv->Release();if(dsv)dsv->Release();
+    ID3D11PixelShader* ps=nullptr;
+    ctx->PSGetShader(&ps,nullptr,nullptr);
+    const auto shader=reinterpret_cast<uintptr_t>(ps);
+    if(ps)ps->Release();
+    UINT vpCount=1;D3D11_VIEWPORT vp{};
+    ctx->RSGetViewports(&vpCount,&vp);
+    ID3D11ShaderResourceView* views[8]{};
+    ctx->PSGetShaderResources(0,8,views);
+    wchar_t inputs[420]{};size_t used=0;
+    for(UINT i=0;i<8;++i) {
+        const auto v=MpDescribePostFxView(views[i]);
+        if(views[i])views[i]->Release();
+        if(!v.identity || used>=_countof(inputs)-55)continue;
+        const int n=swprintf_s(inputs+used,_countof(inputs)-used,
+            L" t%u=%ux%u/f%u@%llX",i,v.w,v.h,v.format,
+            static_cast<unsigned long long>(v.identity));
+        if(n>0)used+=static_cast<size_t>(n);
+    }
+    const auto ret=reinterpret_cast<uintptr_t>(caller);
+    const auto rva=ret>=g_moduleBase && ret-g_moduleBase<0x2000000?ret-g_moduleBase:0;
+    MpResolutionTrace(L"MP_POSTFX_PASS frame=%u seq=%u composite=%d rva=%llX "
+        L"indexed=%d count=%u ps=%llX globals=%ux%u rt=%ux%u@%llX depth=%ux%u@%llX "
+        L"vp=%.0fx%.0f inputs=%ls",t_mpPostFxTraceEngine,
+        t_mpInsideEngineComposite ? ++t_mpPostFxTraceCompositeSeq : ++t_mpPostFxTraceSeq,
+        t_mpInsideEngineComposite?1:0,static_cast<unsigned long long>(rva),indexed?1:0,count,
+        static_cast<unsigned long long>(shader),MpHotReadOr<unsigned>(g_moduleBase+kWidthRva),
+        MpHotReadOr<unsigned>(g_moduleBase+kHeightRva),rt.w,rt.h,
+        static_cast<unsigned long long>(rt.identity),depth.w,depth.h,
+        static_cast<unsigned long long>(depth.identity),vpCount==1?vp.Width:0.f,
+        vpCount==1?vp.Height:0.f,inputs);
+}
+
+// rc11: observe the rc10 anchor without changing dimensions, targets or raster.
+// This callsite is only known for the supplied newer MP executable.
+static void MpTracePostFxAnchor(ID3D11DeviceContext* ctx,void* caller,UINT indices) {
+    if(!g_releaseDiagnosticsEnabled || !g_mpPostFxOrderTrace || g_gammaNativeTrialActive || !g_srScaleReady ||
+       indices!=6 || !ctx || ctx!=g_ngxContext || !g_moduleBase ||
+       GetCurrentThreadId()!=g_renderTid || t_mpInsideEngineComposite ||
+       t_mpLateEvaluating || !InterlockedCompareExchange(&g_srFrameInside,0,0)) return;
+    const uintptr_t ret=reinterpret_cast<uintptr_t>(caller);
+    if(ret!=g_moduleBase+0x341258u) return;
+    const unsigned char expected[]={0xFF,0x50,0x60,0x48,0x8B,0x8B,0x70,0x05,
+        0x00,0x00,0x48,0x85,0xC9,0x74,0x0E};
+    if(std::memcmp(reinterpret_cast<const void*>(ret-3),expected,sizeof(expected))!=0) return;
+    const auto n=++g_mpPostFxAnchorSamples;
+    if(n>2 && n%120!=0) return;
+    t_mpPostFxTraceWorld=g_srFrameHooks;
+    t_mpPostFxTraceEngine=ReadEngineFrame();
+    t_mpPostFxTraceSeq=0;
+    t_mpPostFxTraceCompositeSeq=0;
+    ID3D11RenderTargetView* rtv=nullptr;
+    ctx->OMGetRenderTargets(1,&rtv,nullptr);
+    ID3D11Resource* resource=nullptr;
+    if(rtv){rtv->GetResource(&resource);rtv->Release();}
+    ID3D11Texture2D* tex=nullptr;
+    D3D11_TEXTURE2D_DESC td{};
+    if(resource){
+        if(SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D),
+            reinterpret_cast<void**>(&tex))) && tex){tex->GetDesc(&td);tex->Release();}
+        resource->Release();
+    }
+    UINT count=1; D3D11_VIEWPORT vp{};
+    ctx->RSGetViewports(&count,&vp);
+    MpResolutionTrace(L"MP_POSTFX_ORDER frame=%u stage=LOW_POSTFX_ANCHOR n=%llu "
+        L"globals=%ux%u rt=%ux%u vp=%.0fx%.0f reduced=%d no_mutation=1",
+        ReadEngineFrame(),n,MpHotReadOr<unsigned>(g_moduleBase+kWidthRva),
+        MpHotReadOr<unsigned>(g_moduleBase+kHeightRva),td.Width,td.Height,
+        count==1?vp.Width:0.f,count==1?vp.Height:0.f,
+        InterlockedCompareExchange(&g_srGlobalsReduced,0,0)?1:0);
+}
+
+// rc16: experimental display-resolution replay of the two observed late
+// overlay candidates. No unverified engine wrapper writes. Preserve original
+// draws, snapshot mutable buffers before they can be overwritten, and replay
+// against reconstructed scene color after NGX. Candidate shader identity is
+// not yet proven; this is deliberately opt-in.
+using Microsoft::WRL::ComPtr;
+
+// rc17: identify actual fake-scope bytecode by its reflected resources and
+// variables, not by an inferred draw return address. Only mode 6 uses these
+// hooks. Tag shader objects instead of retaining them beyond engine lifetime.
+struct MpScopeShaderTag {
+    int image=-1,scope=-1,blur=-1;
+    int hudBuffer=-1,radiusBuffer=-1;
+    UINT hudOffset=0,radiusOffset=0;
+    UINT flags=0; // bit 0 = reflected, 1 = HUD variable, 2 = scope params
+    UINT textureCount=0;
+    UINT usedFlags=0; // D3D_SVF_USED, not merely declared
+    int distort=-1;
+    uint64_t bytecodeHash=0;
+    char textures[256]{};
+};
+static const GUID kMpScopeShaderTag={0xd9a6ca6e,0xb617,0x4cb2,{0x86,0x09,0x92,0x17,0x12,0x04,0x00,0x06}};
+static bool MpScopeTagMatches(const MpScopeShaderTag& t) {
+    return t.image>=0 && t.scope>=0 && t.blur>=0 && (t.flags&6)==6;
+}
+using MpCreatePixelShaderFn=HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*,const void*,SIZE_T,ID3D11ClassLinkage*,ID3D11PixelShader**);
+static MpCreatePixelShaderFn g_mpOriginalCreatePixelShader=nullptr;
+static SRWLOCK g_mpShaderHookLock=SRWLOCK_INIT;
+static volatile LONG g_mpShaderHookReady=0;
+static volatile LONG g_mpShaderCreated=0,g_mpShaderReflected=0,g_mpShaderMatched=0;
+static uint64_t MpScopeBytecodeHash(const void* bytes,SIZE_T length) {
+    uint64_t h=14695981039346656037ULL;
+    const auto* p=static_cast<const BYTE*>(bytes);
+    for(SIZE_T i=0;i<length;++i){h^=p[i];h*=1099511628211ULL;}
+    return h;
+}
+static bool MpScopeWriteEvidence(const wchar_t* path,const void* data,DWORD size) {
+    HANDLE f=CreateFileW(path,GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(f==INVALID_HANDLE_VALUE)return false;
+    DWORD written=0;const BOOL ok=WriteFile(f,data,size,&written,nullptr);
+    CloseHandle(f);
+    if(!ok || written!=size){DeleteFileW(path);return false;}
+    return true;
+}
+static void MpDumpScopeBytecode(const void* bytes,SIZE_T length,const MpScopeShaderTag& tag,LONG created) {
+    if(g_mpScopeExperiment!=8 || !g_releaseDiagnosticsEnabled || created>2048 || !length || length>1024*1024)return;
+    wchar_t temp[MAX_PATH]{},dir[MAX_PATH+64]{},path[MAX_PATH+128]{};
+    const DWORD n=GetTempPathW(_countof(temp),temp);
+    if(!n || n>=_countof(temp))return;
+    if(swprintf_s(dir,L"%lsanomaly_ngx_scope_rc19_%lu",temp,GetCurrentProcessId())<0)return;
+    if(!CreateDirectoryW(dir,nullptr) && GetLastError()!=ERROR_ALREADY_EXISTS)return;
+    if(swprintf_s(path,L"%ls\\%016llX_%llu.dxbc",dir,static_cast<unsigned long long>(tag.bytecodeHash),static_cast<unsigned long long>(length))<0)return;
+    if(GetFileAttributesW(path)!=INVALID_FILE_ATTRIBUTES)return;
+    static volatile LONG64 rawBytes=0,asmBytes=0;
+    if(InterlockedAdd64(&rawBytes,LONG64(length))>64LL*1024*1024)return;
+    if(!MpScopeWriteEvidence(path,bytes,DWORD(length)))return;
+    ComPtr<ID3DBlob> disasm;bool textWritten=false;
+    if(SUCCEEDED(D3DDisassemble(bytes,length,0,nullptr,disasm.GetAddressOf())) && disasm && disasm->GetBufferSize()<=4*1024*1024 &&
+       InterlockedAdd64(&asmBytes,LONG64(disasm->GetBufferSize()))<=128LL*1024*1024 &&
+       swprintf_s(path,L"%ls\\%016llX_%llu.asm.txt",dir,static_cast<unsigned long long>(tag.bytecodeHash),static_cast<unsigned long long>(length))>=0)
+        textWritten=MpScopeWriteEvidence(path,disasm->GetBufferPointer(),DWORD(disasm->GetBufferSize()));
+    MpResolutionTrace(L"MP_SCOPE_BYTECODE hash=%016llX bytes=%llu used=%u flags=%u asm=%d dir=%ls",
+        static_cast<unsigned long long>(tag.bytecodeHash),static_cast<unsigned long long>(length),tag.usedFlags,tag.flags,textWritten?1:0,dir);
+}
+static HRESULT STDMETHODCALLTYPE MpHookCreatePixelShader(ID3D11Device* device,const void* bytecode,SIZE_T length,
+    ID3D11ClassLinkage* linkage,ID3D11PixelShader** result) {
+    const HRESULT hr=g_mpOriginalCreatePixelShader(device,bytecode,length,linkage,result);
+    if(FAILED(hr) || !result || !*result || !bytecode || !length || !MpScopeInspectEnabled())return hr;
+    const LONG n=InterlockedIncrement(&g_mpShaderCreated);
+    MpScopeShaderTag tag{};
+    if(g_mpScopeExperiment==8 || MpLensHistoryEnabled() || MpLensPixelEnabled())tag.bytecodeHash=MpScopeBytecodeHash(bytecode,length);
+    ComPtr<ID3D11ShaderReflection> reflection;
+    if(SUCCEEDED(D3DReflect(bytecode,length,IID_ID3D11ShaderReflection,
+        reinterpret_cast<void**>(reflection.GetAddressOf()))) && reflection) {
+        D3D11_SHADER_DESC d{};
+        if(SUCCEEDED(reflection->GetDesc(&d))) {
+            tag.flags=1;InterlockedIncrement(&g_mpShaderReflected);
+            for(UINT i=0;i<d.BoundResources;++i) {
+                D3D11_SHADER_INPUT_BIND_DESC b{};
+                if(FAILED(reflection->GetResourceBindingDesc(i,&b)) || !b.Name || b.Type!=D3D_SIT_TEXTURE)continue;
+                ++tag.textureCount;
+                if(!std::strcmp(b.Name,"s_image"))tag.image=int(b.BindPoint);
+                if(!std::strcmp(b.Name,"s_scope"))tag.scope=int(b.BindPoint);
+                if(!std::strcmp(b.Name,"s_blur_2"))tag.blur=int(b.BindPoint);
+                if(!std::strcmp(b.Name,"s_distort"))tag.distort=int(b.BindPoint);
+                const size_t used=std::strlen(tag.textures);
+                if(used+1<sizeof(tag.textures))_snprintf_s(tag.textures+used,sizeof(tag.textures)-used,_TRUNCATE,"%s%u:%s",used?",":"",b.BindPoint,b.Name);
+            }
+            // Read variable binding coordinates from the compiled shader, never
+            // guess a constant-buffer index or offset from the engine version.
+            auto locate=[&](const char* name,int& slot,UINT& offset,UINT flag){
+                D3D11_SHADER_VARIABLE_DESC v{};
+                auto* variable=reflection->GetVariableByName(name);
+                if(!variable || FAILED(variable->GetDesc(&v)))return;
+                tag.flags|=flag;
+                if(v.uFlags&D3D_SVF_USED)tag.usedFlags|=flag;
+                auto* buffer=variable->GetBuffer();D3D11_SHADER_BUFFER_DESC bd{};
+                D3D11_SHADER_INPUT_BIND_DESC binding{};
+                if(buffer && SUCCEEDED(buffer->GetDesc(&bd)) && bd.Name && v.Size>=sizeof(float) &&
+                   SUCCEEDED(reflection->GetResourceBindingDescByName(bd.Name,&binding)) && binding.Type==D3D_SIT_CBUFFER &&
+                   binding.BindPoint<D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT){slot=int(binding.BindPoint);offset=v.StartOffset;}
+            };
+            locate("m_hud_params",tag.hudBuffer,tag.hudOffset,2);
+            locate("fakescope_params3",tag.radiusBuffer,tag.radiusOffset,4);
+        }
+    }
+    const HRESULT tagged=(*result)->SetPrivateData(kMpScopeShaderTag,sizeof(tag),&tag);
+    MpDumpScopeBytecode(bytecode,length,tag,n);
+    if(MpScopeTagMatches(tag)) {
+        const LONG matched=InterlockedIncrement(&g_mpShaderMatched);
+        MpResolutionTrace(L"MP_SCOPE_SHADER_CREATE n=%ld ps=%p image=%d scope=%d blur=%d flags=%u tagged=0x%08X used=%u hash=%016llX textures=%hs",
+            matched,*result,tag.image,tag.scope,tag.blur,tag.flags,static_cast<unsigned>(tagged),tag.usedFlags,static_cast<unsigned long long>(tag.bytecodeHash),tag.textures);
+    }
+    if(g_mpScopeExperiment==7 && !MpScopeTagMatches(tag) && (tag.scope>=0 || (tag.flags&4)))
+        MpResolutionTrace(L"MP_SCOPE_SHADER_VARIANT ps=%p image=%d scope=%d blur=%d flags=%u textures=%hs",*result,tag.image,tag.scope,tag.blur,tag.flags,tag.textures);
+    if(n<=3 || n%250==0)MpResolutionTrace(L"MP_SCOPE_SHADER_INVENTORY created=%ld reflected=%ld matched=%ld",n,
+        InterlockedCompareExchange(&g_mpShaderReflected,0,0),InterlockedCompareExchange(&g_mpShaderMatched,0,0));
+    return hr;
+}
+// rc18: observe actual scope-family bindings before the render-thread/context
+// filters. Do not retain shader pointers or change bindings on foreign contexts.
+using MpPSSetShaderFn=void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*,ID3D11PixelShader*,ID3D11ClassInstance* const*,UINT);
+static MpPSSetShaderFn g_mpOriginalPSSetShader=nullptr;
+static volatile LONG g_mpScopeBindCount=0,g_mpScopeExactBindCount=0,g_mpScopeForeignDrawCount=0;
+static thread_local bool t_mpScopeReplayBinding=false;
+static bool MpReadScopeShaderTag(ID3D11PixelShader* ps,MpScopeShaderTag& tag) {
+    UINT size=sizeof(tag);
+    return ps && SUCCEEDED(ps->GetPrivateData(kMpScopeShaderTag,&size,&tag)) && size==sizeof(tag);
+}
+static bool MpScopeRelated(const MpScopeShaderTag& t) {return t.scope>=0 || (t.flags&4)!=0;}
+static void STDMETHODCALLTYPE MpHookPSSetShader(ID3D11DeviceContext* ctx,ID3D11PixelShader* ps,ID3D11ClassInstance* const* instances,UINT count) {
+    g_mpOriginalPSSetShader(ctx,ps,instances,count);
+    MpScopeShaderTag tag{};
+    if(!MpScopeDispatchInspectEnabled() || t_mpScopeReplayBinding || !MpReadScopeShaderTag(ps,tag) || !MpScopeRelated(tag))return;
+    const LONG n=MpScopeTagMatches(tag)?InterlockedIncrement(&g_mpScopeExactBindCount):InterlockedIncrement(&g_mpScopeBindCount);
+    if(n<=16 || n%120==0) {
+        const auto a=reinterpret_cast<uintptr_t>(_ReturnAddress());
+        const auto rva=a>=g_moduleBase && a-g_moduleBase<0x2000000?a-g_moduleBase:0;
+        MpResolutionTrace(L"MP_SCOPE_SHADER_BIND n=%ld generation=%lld frame=%u allocated=%d ctx=%p context_type=%u tid=%lu main_ctx=%d render_tid=%d ps=%p exact=%d rva=%llX image=%d scope=%d blur=%d flags=%u textures=%hs",
+            n,g_srTransitionGeneration,ReadEngineFrame(),g_srStartupMode,ctx,unsigned(ctx->GetType()),GetCurrentThreadId(),ctx==g_ngxContext?1:0,GetCurrentThreadId()==g_renderTid?1:0,ps,MpScopeTagMatches(tag)?1:0,
+            static_cast<unsigned long long>(rva),tag.image,tag.scope,tag.blur,tag.flags,tag.textures);
+    }
+}
+static volatile LONG g_mpScopeBindHookReady=0;
+static void MpInstallScopeBindingHook(ID3D11Device* device) {
+    if(!MpScopeDispatchInspectEnabled() || !device)return;
+    ComPtr<ID3D11DeviceContext> ctx;device->GetImmediateContext(ctx.GetAddressOf());
+    if(!ctx)return;
+    AcquireSRWLockExclusive(&g_mpShaderHookLock);
+    if(!g_mpScopeBindHookReady){
+        void** vt=*reinterpret_cast<void***>(ctx.Get());
+        void* target=vt?vt[9]:nullptr;
+        MH_STATUS rc=target?MH_CreateHook(target,reinterpret_cast<void*>(&MpHookPSSetShader),reinterpret_cast<void**>(&g_mpOriginalPSSetShader)):MH_ERROR_NOT_EXECUTABLE;
+        if(rc==MH_OK){rc=MH_EnableHook(target);if(rc!=MH_OK)MH_RemoveHook(target);}
+        InterlockedExchange(&g_mpScopeBindHookReady,rc==MH_OK?1:0);
+        MpResolutionTrace(L"MP_SCOPE_BIND_HOOK slot=9 installed=%d status=%d ctx=%p",rc==MH_OK?1:0,rc,ctx.Get());
+    }
+    ReleaseSRWLockExclusive(&g_mpShaderHookLock);
+}
+static void MpInstallScopeShaderDevice(ID3D11Device* device) {
+    if(!MpScopeInspectEnabled() || !device)return;
+    AcquireSRWLockExclusive(&g_mpShaderHookLock);
+    if(!InterlockedCompareExchange(&g_mpShaderHookReady,0,0)) {
+        void** vt=*reinterpret_cast<void***>(device);
+        void* target=vt?vt[15]:nullptr; // ID3D11Device::CreatePixelShader
+        MH_STATUS rc=target?MH_CreateHook(target,reinterpret_cast<void*>(&MpHookCreatePixelShader),
+            reinterpret_cast<void**>(&g_mpOriginalCreatePixelShader)):MH_ERROR_NOT_EXECUTABLE;
+        if(rc==MH_OK){rc=MH_EnableHook(target);if(rc!=MH_OK)MH_RemoveHook(target);}
+        InterlockedExchange(&g_mpShaderHookReady,rc==MH_OK?1:0);
+        MpResolutionTrace(L"MP_SCOPE_SHADER_HOOK slot=15 installed=%d status=%d",g_mpShaderHookReady?1:0,rc);
+    }
+    ReleaseSRWLockExclusive(&g_mpShaderHookLock);
+    MpInstallScopeBindingHook(device);
+}
+using MpCreateDeviceFn=decltype(&D3D11CreateDevice);
+using MpCreateSwapFn=decltype(&D3D11CreateDeviceAndSwapChain);
+static MpCreateDeviceFn g_mpOriginalCreateDevice=nullptr;
+static MpCreateSwapFn g_mpOriginalCreateSwap=nullptr;
+static void MpScopeDeviceFromResult(ID3D11Device** d,ID3D11DeviceContext** c) {
+    if(d && *d)MpInstallScopeShaderDevice(*d);
+    else if(c && *c){ComPtr<ID3D11Device> device;(*c)->GetDevice(device.GetAddressOf());MpInstallScopeShaderDevice(device.Get());}
+}
+static HRESULT WINAPI MpHookCreateDevice(IDXGIAdapter* a,D3D_DRIVER_TYPE t,HMODULE software,UINT flags,
+    const D3D_FEATURE_LEVEL* levels,UINT levelCount,UINT sdk,ID3D11Device** d,D3D_FEATURE_LEVEL* chosen,ID3D11DeviceContext** c) {
+    HRESULT hr=g_mpOriginalCreateDevice(a,t,software,flags,levels,levelCount,sdk,d,chosen,c);
+    if(SUCCEEDED(hr))MpScopeDeviceFromResult(d,c);return hr;
+}
+static HRESULT WINAPI MpHookCreateSwap(IDXGIAdapter* a,D3D_DRIVER_TYPE t,HMODULE software,UINT flags,
+    const D3D_FEATURE_LEVEL* levels,UINT levelCount,UINT sdk,const DXGI_SWAP_CHAIN_DESC* desc,
+    IDXGISwapChain** swap,ID3D11Device** d,D3D_FEATURE_LEVEL* chosen,ID3D11DeviceContext** c) {
+    HRESULT hr=g_mpOriginalCreateSwap(a,t,software,flags,levels,levelCount,sdk,desc,swap,d,chosen,c);
+    if(SUCCEEDED(hr))MpScopeDeviceFromResult(d,c);return hr;
+}
+static void MpInstallScopeShaderEarly() {
+    if(!MpScopeInspectEnabled())return;
+    HMODULE module=GetModuleHandleW(L"d3d11.dll");
+    if(!module)return;
+    const char* names[]={"D3D11CreateDevice","D3D11CreateDeviceAndSwapChain"};
+    void* detours[]={reinterpret_cast<void*>(&MpHookCreateDevice),reinterpret_cast<void*>(&MpHookCreateSwap)};
+    void** originals[]={reinterpret_cast<void**>(&g_mpOriginalCreateDevice),reinterpret_cast<void**>(&g_mpOriginalCreateSwap)};
+    for(unsigned i=0;i<2;++i){
+        void* target=reinterpret_cast<void*>(GetProcAddress(module,names[i]));
+        MH_STATUS rc=target?MH_CreateHook(target,detours[i],originals[i]):MH_ERROR_NOT_EXECUTABLE;
+        if(rc==MH_OK){rc=MH_EnableHook(target);if(rc!=MH_OK)MH_RemoveHook(target);}
+        MpResolutionTrace(L"MP_SCOPE_SHADER_EARLY export=%hs installed=%d status=%d",names[i],rc==MH_OK?1:0,rc);
+    }
+}
+// Sample the actual activation constants from the original bound PS buffer.
+// This deliberately incurs a GPU wait on sampled diagnostic frames only.
+static bool MpReadScopeGate(ID3D11DeviceContext* ctx,int slot,UINT offset,float& value) {
+    if(slot<0 || slot>=int(D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT))return false;
+    ComPtr<ID3D11Buffer> buffer;UINT first=0,num=0;
+    if(g_context1)g_context1->PSGetConstantBuffers1(UINT(slot),1,buffer.GetAddressOf(),&first,&num);
+    else ctx->PSGetConstantBuffers(UINT(slot),1,buffer.GetAddressOf());
+    if(!buffer)return false;
+    D3D11_BUFFER_DESC d{};buffer->GetDesc(&d);
+    const UINT64 byte=UINT64(first)*16+offset;
+    if(byte+sizeof(float)>d.ByteWidth || d.ByteWidth>1024*1024 ||
+       (num && UINT64(offset)+sizeof(float)>UINT64(num)*16))return false;
+    ComPtr<ID3D11Device> device;ctx->GetDevice(device.GetAddressOf());
+    ComPtr<ID3D11Buffer> staging;
+    d.Usage=D3D11_USAGE_STAGING;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;d.BindFlags=0;d.MiscFlags=0;d.StructureByteStride=0;
+    if(!device || FAILED(device->CreateBuffer(&d,nullptr,staging.GetAddressOf())))return false;
+    ctx->CopyResource(staging.Get(),buffer.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if(FAILED(ctx->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped)))return false;
+    if(mapped.pData)std::memcpy(&value,static_cast<const BYTE*>(mapped.pData)+byte,sizeof(float));
+    ctx->Unmap(staging.Get(),0);
+    return mapped.pData!=nullptr;
+}
+// rc19: bounded per-generation census. Only the main context/thread reaches
+// this helper. Raw shader code is exported at creation; hash joins the census
+// to that file even when COM pointers are reused on renderer reconstruction.
+static void MpScopeEvidenceDraw(ID3D11DeviceContext* ctx,const MpScopeShaderTag& tag,ID3D11PixelShader* ps,uintptr_t rva,bool indexed,UINT count) {
+    if(g_mpScopeExperiment!=8 || !g_releaseDiagnosticsEnabled || !tag.bytecodeHash)return;
+    if(count!=3 && count!=4 && count!=6 && !MpScopeRelated(tag) && !(tag.usedFlags&2))return;
+    struct Entry {uint64_t hash=0;uintptr_t rva=0;UINT count=0;bool indexed=false;unsigned samples=0;};
+    static Entry seen[4096]{};static LONG64 generation=-1;
+    if(generation!=g_srTransitionGeneration){generation=g_srTransitionGeneration;for(auto& e:seen)e=Entry{};}
+    size_t slot=size_t((tag.bytecodeHash^(uint64_t(rva)*1099511628211ULL)^count^(indexed?0x10000:0))%_countof(seen));
+    Entry* entry=nullptr;
+    for(size_t i=0;i<_countof(seen);++i){auto& e=seen[(slot+i)%_countof(seen)];
+        if(!e.hash){e.hash=tag.bytecodeHash;e.rva=rva;e.count=count;e.indexed=indexed;entry=&e;break;}
+        if(e.hash==tag.bytecodeHash && e.rva==rva && e.count==count && e.indexed==indexed){entry=&e;break;}}
+    if(!entry)return;
+    const unsigned n=++entry->samples;
+    const bool gate=MpScopeTagMatches(tag) || rva==0x330B0B || ((count==3 || count==4 || count==6) && (tag.usedFlags&4)!=0);
+    if(n==1 || (gate && n%60==0)){
+        ComPtr<ID3D11RenderTargetView> rt;ctx->OMGetRenderTargets(1,rt.GetAddressOf(),nullptr);
+        const auto out=MpDescribePostFxView(rt.Get());
+        D3D11_VIEWPORT vp{};UINT vpCount=1;ctx->RSGetViewports(&vpCount,&vp);
+        MpResolutionTrace(L"MP_SCOPE_EVIDENCE_DRAW gen=%lld frame=%u allocated=%d hash=%016llX rva=%llX ps=%p n=%u indexed=%d count=%u flags=%u used=%u rt=%ux%u vp=%.0fx%.0f textures=%hs",
+            generation,ReadEngineFrame(),g_srStartupMode,static_cast<unsigned long long>(tag.bytecodeHash),static_cast<unsigned long long>(rva),ps,n,indexed?1:0,count,tag.flags,tag.usedFlags,out.w,out.h,vp.Width,vp.Height,tag.textures);
+        if(gate){
+            float hud=0.f,radius=0.f;
+            const bool h=MpReadScopeGate(ctx,tag.hudBuffer,tag.hudOffset,hud);
+            const bool r=MpReadScopeGate(ctx,tag.radiusBuffer,tag.radiusOffset,radius);
+            MpPostFxTraceView inputs[4]{};const int slots[]={tag.image,tag.blur,tag.scope,tag.distort};
+            for(unsigned i=0;i<4;++i)if(slots[i]>=0 && slots[i]<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT){
+                ComPtr<ID3D11ShaderResourceView> view;ctx->PSGetShaderResources(UINT(slots[i]),1,view.GetAddressOf());inputs[i]=MpDescribePostFxView(view.Get());}
+            MpResolutionTrace(L"MP_SCOPE_EVIDENCE_GATE gen=%lld frame=%u allocated=%d hash=%016llX rva=%llX n=%u used=%u hud_known=%d hud=%.6f radius_known=%d radius=%.6f image=%ux%u blur=%ux%u scope=%ux%u distort=%ux%u@%llX",
+                generation,ReadEngineFrame(),g_srStartupMode,static_cast<unsigned long long>(tag.bytecodeHash),static_cast<unsigned long long>(rva),n,tag.usedFlags,h?1:0,hud,r?1:0,radius,inputs[0].w,inputs[0].h,inputs[1].w,inputs[1].h,inputs[2].w,inputs[2].h,inputs[3].w,inputs[3].h,static_cast<unsigned long long>(inputs[3].identity));
+        }
+    }
+}
+static int MpInspectScopeShader(ID3D11DeviceContext* ctx,void* caller,bool indexed,UINT count) {
+    if(!MpScopeInspectEnabled() || MpLensHistoryEnabled() || MpLensPixelEnabled() || !ctx || g_gammaNativeTrialActive)return -1;
+    const bool main=ctx==g_ngxContext && GetCurrentThreadId()==g_renderTid;
+    if(!main && !MpScopeDispatchInspectEnabled())return -1;
+    ComPtr<ID3D11PixelShader> ps;ctx->PSGetShader(ps.GetAddressOf(),nullptr,nullptr);
+    if(!ps)return -1;
+    MpScopeShaderTag tag{};UINT size=sizeof(tag);
+    const bool known=SUCCEEDED(ps->GetPrivateData(kMpScopeShaderTag,&size,&tag)) && size==sizeof(tag);
+    const bool match=known && MpScopeTagMatches(tag);
+    if(!main){
+        if(known && MpScopeRelated(tag)) {
+            const LONG n=InterlockedIncrement(&g_mpScopeForeignDrawCount);
+            if(n<=16 || n%120==0)MpResolutionTrace(L"MP_SCOPE_SHADER_FOREIGN_DRAW n=%ld ctx=%p type=%u tid=%lu main_ctx=%d render_tid=%d ps=%p exact=%d indexed=%d count=%u",
+                n,ctx,unsigned(ctx->GetType()),GetCurrentThreadId(),ctx==g_ngxContext?1:0,GetCurrentThreadId()==g_renderTid?1:0,ps.Get(),match?1:0,indexed?1:0,count);
+        }
+        return -1; // no foreign-context readback or replay
+    }
+    if(g_mpScopeExperiment==7 && known && !match && MpScopeRelated(tag)){
+        static thread_local ID3D11PixelShader* last=nullptr;static thread_local unsigned variants=0;
+        if(last!=ps.Get() && variants<32){last=ps.Get();++variants;MpResolutionTrace(L"MP_SCOPE_SHADER_VARIANT_DRAW ps=%p flags=%u image=%d scope=%d blur=%d textures=%hs",ps.Get(),tag.flags,tag.image,tag.scope,tag.blur,tag.textures);}
+    }
+    const auto ret=reinterpret_cast<uintptr_t>(caller);
+    const uintptr_t rva=ret>=g_moduleBase && ret-g_moduleBase<0x2000000?ret-g_moduleBase:0;
+    if(g_mpScopeExperiment==8){
+        if(known)MpScopeEvidenceDraw(ctx,tag,ps.Get(),rva,indexed,count);
+        return -1; // evidence mode never admits replay, even for exact matches
+    }
+    const int candidate=rva==0x3A0CEB?0:rva==0x3A151B?1:rva==0x330B0B?2:t_mpInsideEngineComposite?3:-1;
+    static LONG64 generation=-1;static ID3D11PixelShader* seen[4]{};static unsigned matches=0,candidates=0;
+    if(generation!=g_srTransitionGeneration){generation=g_srTransitionGeneration;for(auto& v:seen)v=nullptr;matches=0;candidates=0;
+        MpResolutionTrace(L"MP_SCOPE_SHADER_GENERATION generation=%lld created=%ld reflected=%ld matched=%ld",generation,
+            InterlockedCompareExchange(&g_mpShaderCreated,0,0),InterlockedCompareExchange(&g_mpShaderReflected,0,0),InterlockedCompareExchange(&g_mpShaderMatched,0,0));}
+    if(candidate>=0 && seen[candidate]!=ps.Get() && candidates<32) {
+        ++candidates;
+        seen[candidate]=ps.Get();
+        MpResolutionTrace(L"MP_SCOPE_SHADER_CANDIDATE generation=%lld frame=%u rva=%llX ps=%p tagged=%d flags=%u image=%d scope=%d blur=%d textures=%hs",
+            generation,ReadEngineFrame(),static_cast<unsigned long long>(rva),ps.Get(),known?1:0,tag.flags,tag.image,tag.scope,tag.blur,tag.textures);
+    }
+    if(!match)return -1;
+    const unsigned n=++matches;
+    if(n<=8 || n%120==0){
+        ComPtr<ID3D11RenderTargetView> rt;ctx->OMGetRenderTargets(1,rt.GetAddressOf(),nullptr);
+        const auto out=MpDescribePostFxView(rt.Get());
+        const int slots[]={tag.image,tag.scope,tag.blur};MpPostFxTraceView inputs[3]{};
+        for(unsigned i=0;i<3;++i)if(slots[i]>=0 && slots[i]<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT){
+            ComPtr<ID3D11ShaderResourceView> view;ctx->PSGetShaderResources(UINT(slots[i]),1,view.GetAddressOf());inputs[i]=MpDescribePostFxView(view.Get());}
+        MpResolutionTrace(L"MP_SCOPE_SHADER_DRAW generation=%lld frame=%u n=%u rva=%llX indexed=%d count=%u mode=%d composite=%d ps=%p rt=%ux%u@%llX image=t%d:%ux%u@%llX scope=t%d:%ux%u@%llX blur=t%d:%ux%u@%llX",
+            generation,ReadEngineFrame(),n,static_cast<unsigned long long>(rva),indexed?1:0,count,g_activeMode,t_mpInsideEngineComposite?1:0,ps.Get(),
+            out.w,out.h,static_cast<unsigned long long>(out.identity),tag.image,inputs[0].w,inputs[0].h,static_cast<unsigned long long>(inputs[0].identity),
+            tag.scope,inputs[1].w,inputs[1].h,static_cast<unsigned long long>(inputs[1].identity),tag.blur,inputs[2].w,inputs[2].h,static_cast<unsigned long long>(inputs[2].identity));
+    }
+    if(g_releaseDiagnosticsEnabled && (n<=3 || n%120==0)){
+        float hud=0.f,radius=0.f;
+        const bool h=MpReadScopeGate(ctx,tag.hudBuffer,tag.hudOffset,hud);
+        const bool r=MpReadScopeGate(ctx,tag.radiusBuffer,tag.radiusOffset,radius);
+        MpResolutionTrace(L"MP_SCOPE_SHADER_GATE frame=%u mode=%d n=%u hud_known=%d radius_known=%d hud=%.6f radius=%.6f gate=%d",
+            ReadEngineFrame(),g_activeMode,n,h?1:0,r?1:0,hud,radius,h&&r?(hud>0.f&&radius>0.f?1:0):-1);
+    }
+    return tag.image;
+}
+
+static constexpr UINT kMpReplaySrvCount=32;
+static constexpr UINT kMpReplayCbCount=D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
+static constexpr UINT kMpReplayVbCount=D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
+struct MpReplayPacket {
+    bool valid=false;
+    unsigned frame=0;
+    uintptr_t rva=0;
+    LONG64 generation=0,world=0;
+    UINT count=0,start=0,firstInstance=0;
+    bool indexed=true,instanced=false;
+    INT base=0;
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11InputLayout> layout;
+    ComPtr<ID3D11RasterizerState> rs;
+    ComPtr<ID3D11BlendState> blend;
+    ComPtr<ID3D11DepthStencilState> ds;
+    FLOAT blendFactor[4]{};
+    UINT sampleMask=0,stencilRef=0;
+    D3D11_PRIMITIVE_TOPOLOGY topology=D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    D3D11_VIEWPORT viewport{};
+    D3D11_RECT scissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+    UINT scissorCount=0;
+    ComPtr<ID3D11ShaderResourceView> srv[kMpReplaySrvCount],vsSrv[kMpReplaySrvCount];
+    bool sceneAlias[kMpReplaySrvCount]{};
+    ComPtr<ID3D11SamplerState> samplers[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT],vsSamplers[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT];
+    ComPtr<ID3D11Buffer> vb[kMpReplayVbCount],ib,vcb[kMpReplayCbCount],pcb[kMpReplayCbCount];
+    bool vbUsed[kMpReplayVbCount]{},vcbUsed[kMpReplayCbCount]{},pcbUsed[kMpReplayCbCount]{};
+    UINT strides[kMpReplayVbCount]{},offsets[kMpReplayVbCount]{};
+    UINT vcFirst[kMpReplayCbCount]{},vcNum[kMpReplayCbCount]{},pcFirst[kMpReplayCbCount]{},pcNum[kMpReplayCbCount]{};
+    DXGI_FORMAT indexFormat=DXGI_FORMAT_UNKNOWN;
+    UINT indexOffset=0;
+    unsigned hits=0,captures=0,replays=0;
+    void ClearBindings() {
+        valid=false; vs.Reset();ps.Reset();layout.Reset();rs.Reset();blend.Reset();ds.Reset();
+        for(auto& v:srv)v.Reset();for(auto& v:vsSrv)v.Reset();
+        for(auto& s:samplers)s.Reset();for(auto& s:vsSamplers)s.Reset();
+    }
+};
+static MpReplayPacket g_mpReplay[2];
+static constexpr uintptr_t kMpReplayRvas[2]={0x3A0CEB,0x3A151B};
+static bool MpReplayEnabled() {return g_mpScopeExperiment==4 || g_mpScopeExperiment==5 || (g_mpScopeExperiment==6 || g_mpScopeExperiment==7);}
+static bool MpReplaySnapshotBuffer(ID3D11DeviceContext* ctx,ID3D11Buffer* src,
+                                  ComPtr<ID3D11Buffer>& dst,UINT bind) {
+    if(!src) return false;
+    D3D11_BUFFER_DESC d{};src->GetDesc(&d);
+    if(!d.ByteWidth) return false;
+    D3D11_BUFFER_DESC old{};if(dst)dst->GetDesc(&old);
+    if(!dst || old.ByteWidth!=d.ByteWidth || old.BindFlags!=bind) {
+        dst.Reset();d.Usage=D3D11_USAGE_DEFAULT;d.BindFlags=bind;
+        d.CPUAccessFlags=0;d.MiscFlags=0;d.StructureByteStride=0;
+        if(FAILED(g_ngxDevice->CreateBuffer(&d,nullptr,dst.GetAddressOf())))return false;
+    }
+    ctx->CopyResource(dst.Get(),src);
+    return true;
+}
+static void MpCaptureOverlay(ID3D11DeviceContext* ctx,void* caller,UINT count,UINT start,INT base,int identifiedImageSlot,
+    bool indexed,bool instanced,UINT firstInstance) {
+    if(g_mpScopeExperiment==7 && identifiedImageSlot>=0){
+        static unsigned seen=0;const unsigned n=++seen;
+        if(n<=16 || n%120==0)MpResolutionTrace(L"MP_SCOPE_REPLAY_ADMISSION frame=%u n=%u count=%u indexed=%d instanced=%d active=%d allocated=%d world_inside=%d composite=%d ctx1=%d scale_ready=%d busy=%ld renderer=%d",
+            ReadEngineFrame(),n,count,indexed?1:0,instanced?1:0,g_activeMode,g_srStartupMode,InterlockedCompareExchange(&g_srFrameInside,0,0)?1:0,t_mpInsideEngineComposite?1:0,g_context1?1:0,g_srScaleReady?1:0,InterlockedCompareExchange(&g_srConstructorBusy,0,0),g_srLatestCompletedRenderer?1:0);
+    }
+    if(!MpReplayEnabled() || g_gammaNativeTrialActive || !g_srScaleReady || g_srStartupMode==0 ||
+       g_activeMode!=g_srStartupMode || !g_evaluationEnabled || g_fatalEvaluationError ||
+       !g_ngxDevice || !g_context1 || ctx!=g_ngxContext || (count!=6 && !(g_mpScopeExperiment==7 && (count==3 || count==4))) ||
+       GetCurrentThreadId()!=g_renderTid || t_mpInsideEngineComposite || t_mpLateEvaluating ||
+       !InterlockedCompareExchange(&g_srFrameInside,0,0) ||
+       InterlockedCompareExchange(&g_srConstructorBusy,0,0) ||
+       !g_srLatestCompletedRenderer) return;
+    const auto ret=reinterpret_cast<uintptr_t>(caller);
+    const bool identified=(g_mpScopeExperiment==6 || g_mpScopeExperiment==7);
+    const int i=identified?(identifiedImageSlot>=0 && identifiedImageSlot<int(kMpReplaySrvCount)?1:-1):
+        (ret==g_moduleBase+kMpReplayRvas[1]?1:
+        (g_mpScopeExperiment==5 && ret==g_moduleBase+kMpReplayRvas[0]?0:-1));
+    if(i<0)return;
+    auto& p=g_mpReplay[i];
+    p.rva=identified?(ret>=g_moduleBase && ret-g_moduleBase<0x2000000?ret-g_moduleBase:0):kMpReplayRvas[i];
+    if(++p.hits<=8 || p.hits%120==0)
+        MpResolutionTrace(L"MP_NATIVE_OVERLAY_HIT frame=%u rva=%llX count=%u",ReadEngineFrame(),static_cast<unsigned long long>(p.rva),p.hits);
+    p.ClearBindings();
+    void* renderer=reinterpret_cast<void*>(g_srLatestCompletedRenderer);
+    auto* color=GetMpTextureFromSlot(renderer,kColorSlot);
+    auto* generic0=GetMpTextureFromSlot(renderer,0x468);
+    if(!color || !generic0)return;
+    ComPtr<ID3D11RenderTargetView> rt;
+    ComPtr<ID3D11DepthStencilView> depth;
+    ctx->OMGetRenderTargets(1,rt.GetAddressOf(),depth.GetAddressOf());
+    auto reject=[&](const wchar_t* reason){if(identified && (p.hits<=8 || p.hits%120==0))
+        MpResolutionTrace(L"MP_SCOPE_SHADER_CAPTURE_REJECT frame=%u rva=%llX reason=%ls",ReadEngineFrame(),static_cast<unsigned long long>(p.rva),reason);};
+    if(!rt){reject(L"no_rtv");return;}
+    if(depth){
+        if(!identified)return;
+        ComPtr<ID3D11DepthStencilState> ds;UINT ref=0;ctx->OMGetDepthStencilState(ds.GetAddressOf(),&ref);
+        D3D11_DEPTH_STENCIL_DESC state{};if(ds)ds->GetDesc(&state);
+        if(!ds || state.DepthEnable || state.StencilEnable){reject(L"active_depth_or_stencil");return;}
+    }
+    const auto desc=MpDescribePostFxView(rt.Get());
+    const bool sceneSize=desc.w==g_srStartupW && desc.h==g_srStartupH;
+    const bool displaySize=desc.w==g_srDisplayStartupW && desc.h==g_srDisplayStartupH;
+    if((!identified && desc.identity!=reinterpret_cast<uintptr_t>(color)) || (!sceneSize && !(identified&&displaySize))){reject(L"target_size_or_identity");return;}
+    UINT vpCount=1;ctx->RSGetViewports(&vpCount,&p.viewport);
+    if(vpCount!=1 || p.viewport.Width!=float(desc.w) || p.viewport.Height!=float(desc.h) ||
+       p.viewport.TopLeftX!=0 || p.viewport.TopLeftY!=0){reject(L"viewport");return;}
+    ID3D11ShaderResourceView* views[kMpReplaySrvCount]{};
+    ctx->PSGetShaderResources(0,kMpReplaySrvCount,views);
+    const UINT imageSlot=identified?UINT(identifiedImageSlot):0;
+    const auto image=MpDescribePostFxView(views[imageSlot]);
+    const uintptr_t imageIdentity=identified?image.identity:reinterpret_cast<uintptr_t>(generic0);
+    for(UINT j=0;j<kMpReplaySrvCount;++j){
+        p.srv[j].Attach(views[j]);
+        p.sceneAlias[j]=imageIdentity && views[j] && MpDescribePostFxView(views[j]).identity==imageIdentity;
+    }
+    if(identified?(!p.sceneAlias[imageSlot] || image.w!=g_srStartupW || image.h!=g_srStartupH):!p.sceneAlias[0]){reject(L"scene_image_binding_or_size");p.ClearBindings();return;}
+    ID3D11ShaderResourceView* vsViews[kMpReplaySrvCount]{};
+    ctx->VSGetShaderResources(0,kMpReplaySrvCount,vsViews);
+    for(UINT j=0;j<kMpReplaySrvCount;++j)p.vsSrv[j].Attach(vsViews[j]);
+    ctx->VSGetShader(p.vs.GetAddressOf(),nullptr,nullptr);
+    ctx->PSGetShader(p.ps.GetAddressOf(),nullptr,nullptr);
+    ctx->IAGetInputLayout(p.layout.GetAddressOf());ctx->IAGetPrimitiveTopology(&p.topology);
+    ctx->RSGetState(p.rs.GetAddressOf());ctx->OMGetBlendState(p.blend.GetAddressOf(),p.blendFactor,&p.sampleMask);
+    ctx->OMGetDepthStencilState(p.ds.GetAddressOf(),&p.stencilRef);
+    p.scissorCount=_countof(p.scissors);ctx->RSGetScissorRects(&p.scissorCount,p.scissors);
+    ID3D11SamplerState* samplers[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT]{};
+    ctx->PSGetSamplers(0,_countof(samplers),samplers);
+    for(UINT j=0;j<_countof(samplers);++j)p.samplers[j].Attach(samplers[j]);
+    ID3D11SamplerState* vsSamplers[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT]{};
+    ctx->VSGetSamplers(0,_countof(vsSamplers),vsSamplers);
+    for(UINT j=0;j<_countof(vsSamplers);++j)p.vsSamplers[j].Attach(vsSamplers[j]);
+    // The observed passes are ordinary indexed VS/PS full-screen draws.
+    // Reject extra programmable geometry stages rather than silently omit them.
+    ComPtr<ID3D11GeometryShader> gs;ComPtr<ID3D11HullShader> hs;ComPtr<ID3D11DomainShader> ds;
+    ctx->GSGetShader(gs.GetAddressOf(),nullptr,nullptr);ctx->HSGetShader(hs.GetAddressOf(),nullptr,nullptr);
+    ctx->DSGetShader(ds.GetAddressOf(),nullptr,nullptr);
+    if(!p.vs || !p.ps || gs || hs || ds || (p.topology!=D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST && !(g_mpScopeExperiment==7 && p.topology==D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP))){reject(L"geometry_stages");p.ClearBindings();return;}
+    ComPtr<ID3D11Buffer> ib;ctx->IAGetIndexBuffer(ib.GetAddressOf(),&p.indexFormat,&p.indexOffset);
+    bool ok=!indexed || MpReplaySnapshotBuffer(ctx,ib.Get(),p.ib,D3D11_BIND_INDEX_BUFFER);
+    ID3D11Buffer* vb[kMpReplayVbCount]{};
+    ctx->IAGetVertexBuffers(0,kMpReplayVbCount,vb,p.strides,p.offsets);
+    for(UINT j=0;j<kMpReplayVbCount;++j){
+        p.vbUsed[j]=vb[j]!=nullptr;
+        if(vb[j]){if(!MpReplaySnapshotBuffer(ctx,vb[j],p.vb[j],D3D11_BIND_VERTEX_BUFFER))ok=false;vb[j]->Release();}
+    }
+    ID3D11Buffer* vc[kMpReplayCbCount]{},*pc[kMpReplayCbCount]{};
+    g_context1->VSGetConstantBuffers1(0,kMpReplayCbCount,vc,p.vcFirst,p.vcNum);
+    g_context1->PSGetConstantBuffers1(0,kMpReplayCbCount,pc,p.pcFirst,p.pcNum);
+    for(UINT j=0;j<kMpReplayCbCount;++j){
+        p.vcbUsed[j]=vc[j]!=nullptr;p.pcbUsed[j]=pc[j]!=nullptr;
+        if(vc[j]){if(!MpReplaySnapshotBuffer(ctx,vc[j],p.vcb[j],D3D11_BIND_CONSTANT_BUFFER))ok=false;vc[j]->Release();}
+        if(pc[j]){if(!MpReplaySnapshotBuffer(ctx,pc[j],p.pcb[j],D3D11_BIND_CONSTANT_BUFFER))ok=false;pc[j]->Release();}
+    }
+    if(!ok){reject(L"buffer_snapshot");p.ClearBindings();return;}
+    p.indexed=indexed;p.instanced=instanced;p.firstInstance=firstInstance;
+    p.count=count;p.start=start;p.base=base;p.frame=ReadEngineFrame();p.generation=g_srTransitionGeneration;p.world=g_srFrameHooks;p.valid=true;
+    if(++p.captures<=8 || p.captures%120==0)
+        MpResolutionTrace(L"MP_NATIVE_OVERLAY_CAPTURE frame=%u rva=%llX count=%u ps=%p low=%ux%u original_draw=1",
+            p.frame,static_cast<unsigned long long>(p.rva),p.captures,p.ps.Get(),desc.w,desc.h);
+}
+
+static void TryPresentDLAA(void* renderer,LONG64 call,bool verifiedFinalDraw);
+
+// Run only after the actual native consumer is authenticated. The engine has
+// already issued its preceding post-FX commands on this same immediate context.
+// NGX's existing isolated context state protects the in-flight engine draw.
+static void MpTryLatePostFxEvaluate(ID3D11DeviceContext* ctx,UINT indices) {
+    if(!g_mpLatePostFxEvaluate || !t_mpLateRenderer || t_mpLateEvaluating || g_handoffResultReadyThisFrame ||
+       g_mpLatePostFxFailed) return;
+    D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
+    ID3D11ShaderResourceView* original=MpAcquireFinalSceneView(ctx,indices,desc);
+    if(!original) return;
+    original->Release();
+    // Consume the arm BEFORE NGX so an internal DrawIndexed cannot re-enter.
+    void* renderer=t_mpLateRenderer;
+    t_mpLateRenderer=nullptr;
+    t_mpLateEvaluating=true;
+    const auto n=++g_mpLateAttempts;
+    if(g_releaseDiagnosticsEnabled && g_mpPostFxOrderTrace && (n<=8 || n%600==0)) {
+        UINT count=1; D3D11_VIEWPORT vp{};
+        ctx->RSGetViewports(&count,&vp);
+        MpResolutionTrace(L"MP_POSTFX_ORDER frame=%u stage=VERIFIED_FINAL_PRE_EVAL n=%llu "
+            L"scene=%ux%u display=%ux%u slot=1 backbuffer=1 vp=%.0fx%.0f",
+            ReadEngineFrame(),n,g_srStartupW,g_srStartupH,g_displayWidth,g_displayHeight,
+            count==1?vp.Width:0.f,count==1?vp.Height:0.f);
+    }
+    TryPresentDLAA(renderer,t_mpLateCall,true);
+    t_mpLateEvaluating=false;
+    if(g_handoffResultReadyThisFrame) {
+        ++g_mpLateSuccess;
+        if(g_mpPostFxOrderTrace && (n<=8 || n%600==0))
+            MpResolutionTrace(L"MP_POSTFX_ORDER frame=%u stage=LATE_EVAL_READY n=%llu "
+                L"success=%llu before_original_draw=1",
+                ReadEngineFrame(),n,g_mpLateSuccess);
+    }
+}
+
+// rc20: the rc19 capture identified a geometry-based S3DS lens shader, not
+// fakescope.ps. The observed bytecode samples s_prev_frame (t4) in screen
+// coordinates. Keep a private history of the completed scene, and substitute
+// only that one texture for the exact captured shader. Never change the
+// engine's own history, geometry, depth, global resolution or compositor.
+struct MpLensHistory {
+    ComPtr<ID3D11Texture2D> texture;
+    ComPtr<ID3D11ShaderResourceView> view;
+    LONG64 generation=-1,world=-1;
+    unsigned engineFrame=0;
+    D3D11_TEXTURE2D_DESC desc{};
+};
+static MpLensHistory g_mpLensHistory;
+static void MpSaveLensHistory(ID3D11Texture2D* scene,ID3D11Texture2D* presented,unsigned frame) {
+    if(!MpLensHistoryEnabled() || g_gammaNativeTrialActive || g_activeMode==0 || !g_ngxDevice || !g_ngxContext)return;
+    auto& h=g_mpLensHistory;
+    h.world=-1; // invalidate on failure, do not use stale content
+    ID3D11Texture2D* source=g_mpScopeExperiment==9?presented:scene;
+    if(!source || !frame)return;
+    D3D11_TEXTURE2D_DESC d{};source->GetDesc(&d);
+    if(d.Format!=DXGI_FORMAT_R8G8B8A8_UNORM || d.MipLevels!=1 || d.ArraySize!=1 || d.SampleDesc.Count!=1 ||
+       d.Width!=(g_mpScopeExperiment==9?g_displayWidth:g_srStartupW) || d.Height!=(g_mpScopeExperiment==9?g_displayHeight:g_srStartupH))return;
+    if(!h.texture || h.generation!=g_srTransitionGeneration || h.desc.Width!=d.Width || h.desc.Height!=d.Height){
+        h.view.Reset();h.texture.Reset();
+        d.Usage=D3D11_USAGE_DEFAULT;d.CPUAccessFlags=0;d.MiscFlags=0;d.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        if(FAILED(g_ngxDevice->CreateTexture2D(&d,nullptr,h.texture.GetAddressOf())) || !h.texture)return;
+        if(FAILED(g_ngxDevice->CreateShaderResourceView(h.texture.Get(),nullptr,h.view.GetAddressOf())) || !h.view){h.texture.Reset();return;}
+        h.desc=d;h.generation=g_srTransitionGeneration;
+    }
+    g_ngxContext->CopyResource(h.texture.Get(),source); // isolated NGX context; source and destination same size/format
+    h.engineFrame=frame;h.world=g_srFrameHooks;
+    static unsigned n=0;
+    if(++n<=5 || n%120==0)MpResolutionTrace(L"MP_LENS_HISTORY_SAVE mode=%u frame=%u gen=%lld world=%lld n=%u size=%ux%u source=%p history=%p",
+        g_mpScopeExperiment,frame,h.generation,h.world,n,d.Width,d.Height,source,h.texture.Get());
+}
+// Return the original view with a retained COM reference only if substitution
+// succeeded. The original slot is restored directly after this single draw.
+static ComPtr<ID3D11ShaderResourceView> MpLensHistoryBegin(ID3D11DeviceContext* ctx,void* caller,UINT count) {
+    ComPtr<ID3D11ShaderResourceView> original;
+    if(!MpLensHistoryEnabled() || g_gammaNativeTrialActive || !ctx || ctx!=g_ngxContext || GetCurrentThreadId()!=g_renderTid ||
+       t_mpInsideEngineComposite || !g_originalPSSetShaderResources || !g_srLatestCompletedRenderer)return original;
+    const auto ret=reinterpret_cast<uintptr_t>(caller);
+    // The known S3DS lens draw has 168 indices; the same caller can draw other
+    // lens meshes. The bytecode hash, not this inexpensive prefilter, authorizes replacement.
+    if(count!=168 && !(ret>=g_moduleBase && ret-g_moduleBase==0x2F61F5))return original;
+    ComPtr<ID3D11PixelShader> ps;ctx->PSGetShader(ps.GetAddressOf(),nullptr,nullptr);
+    MpScopeShaderTag tag{};
+    if(!MpReadScopeShaderTag(ps.Get(),tag) || tag.bytecodeHash!=0x437D2F45C1FE9169ULL || !(tag.usedFlags&2))return original;
+    ctx->PSGetShaderResources(4,1,original.GetAddressOf());
+    const auto prev=MpDescribePostFxView(original.Get());
+    const auto expected=GetMpTextureFromSlot(reinterpret_cast<void*>(g_srLatestCompletedRenderer),0x660);
+    const bool named=expected && prev.identity==reinterpret_cast<uintptr_t>(expected);
+    const unsigned frame=ReadEngineFrame();
+    auto& h=g_mpLensHistory;
+    const bool fresh=h.view && h.generation==g_srTransitionGeneration && h.world>=0 && h.world+1==g_srFrameHooks &&
+        frame && h.engineFrame && unsigned(frame-h.engineFrame)>0 && unsigned(frame-h.engineFrame)<=2;
+    D3D11_SHADER_RESOURCE_VIEW_DESC vd{};if(original)original->GetDesc(&vd);
+    const bool compatible=original && ((prev.w==g_srStartupW && prev.h==g_srStartupH) ||
+        (prev.w==g_displayWidth && prev.h==g_displayHeight)) &&
+        vd.Format==DXGI_FORMAT_R8G8B8A8_UNORM && vd.ViewDimension==D3D11_SRV_DIMENSION_TEXTURE2D &&
+        vd.Texture2D.MostDetailedMip==0 && vd.Texture2D.MipLevels==1;
+    const bool replace=g_srStartupMode!=0 && g_activeMode==g_srStartupMode && g_srScaleReady &&
+        !g_fatalEvaluationError && g_evaluationEnabled && InterlockedCompareExchange(&g_srGlobalsReduced,0,0)!=0 &&
+        fresh && compatible;
+    static LONG64 generation=-1;static unsigned n=0;
+    if(generation!=g_srTransitionGeneration){generation=g_srTransitionGeneration;n=0;}
+    ++n;
+    if(g_releaseDiagnosticsEnabled && (n<=3 || n%120==0)){
+        float hud=0.f,screenW=0.f,screenInvW=0.f;
+        const bool hudKnown=MpReadScopeGate(ctx,tag.hudBuffer,tag.hudOffset,hud);
+        // These coordinates are verified by the exact shader's exported disassembly.
+        const bool wKnown=MpReadScopeGate(ctx,2,384,screenW);
+        const bool invKnown=MpReadScopeGate(ctx,2,392,screenInvW);
+        D3D11_VIEWPORT vp{};UINT vpc=1;ctx->RSGetViewports(&vpc,&vp);
+        MpResolutionTrace(L"MP_LENS_HISTORY_DRAW mode=%u gen=%lld frame=%u n=%u allocated=%d count=%u hud_known=%d hud=%.4f screen_known=%d screen_w=%.2f inv_w=%.8f vp=%.0fx%.0f t4=%ux%u/f%u@%llX named_prev=%d fresh=%d compatible=%d replace=%d history=%ux%u",
+            g_mpScopeExperiment,generation,frame,n,g_srStartupMode,count,hudKnown?1:0,hud,wKnown&&invKnown?1:0,screenW,screenInvW,vp.Width,vp.Height,
+            prev.w,prev.h,prev.format,static_cast<unsigned long long>(prev.identity),named?1:0,fresh?1:0,compatible?1:0,replace?1:0,h.desc.Width,h.desc.Height);
+    }
+    if(!replace){original.Reset();return original;}
+    ID3D11ShaderResourceView* replacement=h.view.Get();
+    g_originalPSSetShaderResources(ctx,4,1,&replacement);
+    ComPtr<ID3D11ShaderResourceView> bound;ctx->PSGetShaderResources(4,1,bound.GetAddressOf());
+    if(bound.Get()!=replacement){
+        auto* restore=original.Get();g_originalPSSetShaderResources(ctx,4,1,&restore);original.Reset();
+        if(n<=3 || n%120==0)MpResolutionTrace(L"MP_LENS_HISTORY_BIND_FAILED frame=%u n=%u",frame,n);
+    } else if(n<=3 || n%120==0)MpResolutionTrace(L"MP_LENS_HISTORY_BOUND frame=%u n=%u slot=4 verified=1",frame,n);
+    return original;
+}
+static void MpLensHistoryEnd(ID3D11DeviceContext* ctx,const ComPtr<ID3D11ShaderResourceView>& original) {
+    if(!original)return;
+    ID3D11ShaderResourceView* view=original.Get();
+    g_originalPSSetShaderResources(ctx,4,1,&view);
+}
+
+// rc21: bounded, opt-in pixel witness. The normal capture is read-only;
+// the canary uses a constant-output PS for ONE captured SR lens draw only.
+struct MpLensPixelCapture {
+    LONG64 generation=-1,world=-1;
+    unsigned frame=0,draws=0;
+    bool armed=false,attempted=false,preNgx=false,postNgx=false,finalDone=false;
+    ComPtr<ID3D11Texture2D> target;
+    ComPtr<ID3D11Texture2D> extraTargets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT-1];
+};
+static MpLensPixelCapture g_mpLensPixels;
+static bool MpLensPixelPending(ID3D11DeviceContext* ctx,unsigned frame) {
+    const auto& c=g_mpLensPixels;
+    return MpLensPixelEnabled() && g_releaseDiagnosticsEnabled && !g_gammaNativeTrialActive &&
+        ctx && ctx==g_ngxContext && GetCurrentThreadId()==g_renderTid && c.armed && frame &&
+        c.frame==frame && c.generation==g_srTransitionGeneration && c.world==g_srFrameHooks;
+}
+static ComPtr<ID3D11Texture2D> MpLensPixelTexture(ID3D11View* view) {
+    ComPtr<ID3D11Texture2D> tex;ComPtr<ID3D11Resource> resource;
+    if(view){view->GetResource(resource.GetAddressOf());if(resource)resource.As(&tex);}
+    return tex;
+}
+static float MpLensHalfFloat(uint16_t h) {
+    const unsigned e=(h>>10)&31u,m=h&1023u;
+    if(h&0x8000u)return 0.f; // preview only: clamp negative RGB
+    if(e==31u)return m?0.f:1.f;
+    return std::ldexp(float(e?1024u+m:m),e?int(e)-25:-24);
+}
+static BYTE MpLensPreviewByte(float v) {
+    return BYTE(std::min(1.f,std::max(0.f,v))*255.f+0.5f);
+}
+static void MpLensDumpPixels(ID3D11DeviceContext* ctx,ID3D11Texture2D* tex,const wchar_t* stage) {
+    if(!tex || !MpLensPixelPending(ctx,ReadEngineFrame()))return;
+    const auto& c=g_mpLensPixels;
+    D3D11_TEXTURE2D_DESC d{};tex->GetDesc(&d);
+    const bool rgba=d.Format==DXGI_FORMAT_R8G8B8A8_UNORM || d.Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || d.Format==DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    const bool bgra=d.Format==DXGI_FORMAT_B8G8R8A8_UNORM || d.Format==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || d.Format==DXGI_FORMAT_B8G8R8A8_TYPELESS;
+    const bool half=d.Format==DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if(!d.Width || !d.Height || d.Width>4096 || d.Height>4096 || d.ArraySize!=1 || d.MipLevels!=1 || d.SampleDesc.Count!=1 || !(rgba||bgra||half)){
+        MpResolutionTrace(L"MP_LENS_PIXEL_SKIP stage=%ls frame=%u format=%u size=%ux%u samples=%u mips=%u",stage,c.frame,unsigned(d.Format),d.Width,d.Height,d.SampleDesc.Count,d.MipLevels);return;
+    }
+    ComPtr<ID3D11Device> device;ctx->GetDevice(device.GetAddressOf());
+    ComPtr<ID3D11Texture2D> staging;auto sd=d;
+    sd.Usage=D3D11_USAGE_STAGING;sd.BindFlags=0;sd.CPUAccessFlags=D3D11_CPU_ACCESS_READ;sd.MiscFlags=0;
+    if(!device || FAILED(device->CreateTexture2D(&sd,nullptr,staging.GetAddressOf()))){MpResolutionTrace(L"MP_LENS_PIXEL_FAIL stage=%ls create=1",stage);return;}
+    ctx->CopyResource(staging.Get(),tex);
+    // Synchronous readback is limited to one aimed frame per allocated mode.
+    // Allocate before Map so no allocation occurs while the texture is mapped.
+    const size_t pixels=size_t(d.Width)*d.Height*4;
+    std::vector<BYTE> bytes(sizeof(BITMAPFILEHEADER)+sizeof(BITMAPINFOHEADER)+pixels);
+    BITMAPFILEHEADER fh{};fh.bfType=0x4d42;fh.bfSize=DWORD(bytes.size());fh.bfOffBits=sizeof(fh)+sizeof(BITMAPINFOHEADER);
+    BITMAPINFOHEADER ih{};ih.biSize=sizeof(ih);ih.biWidth=LONG(d.Width);ih.biHeight=-LONG(d.Height);ih.biPlanes=1;ih.biBitCount=32;ih.biCompression=BI_RGB;ih.biSizeImage=DWORD(pixels);
+    std::memcpy(bytes.data(),&fh,sizeof(fh));std::memcpy(bytes.data()+sizeof(fh),&ih,sizeof(ih));
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if(FAILED(ctx->Map(staging.Get(),0,D3D11_MAP_READ,0,&m))){MpResolutionTrace(L"MP_LENS_PIXEL_FAIL stage=%ls map=1",stage);return;}
+    if(!m.pData || m.RowPitch<d.Width*(half?8u:4u)){ctx->Unmap(staging.Get(),0);return;}
+    for(UINT y=0;y<d.Height;++y){
+        const BYTE* src=static_cast<const BYTE*>(m.pData)+size_t(y)*m.RowPitch;
+        BYTE* dst=bytes.data()+fh.bfOffBits+size_t(y)*d.Width*4;
+        for(UINT x=0;x<d.Width;++x,dst+=4){
+            if(half){uint16_t v[4];std::memcpy(v,src+size_t(x)*8,8);dst[0]=MpLensPreviewByte(MpLensHalfFloat(v[2]));dst[1]=MpLensPreviewByte(MpLensHalfFloat(v[1]));dst[2]=MpLensPreviewByte(MpLensHalfFloat(v[0]));}
+            else {const BYTE* p=src+size_t(x)*4;dst[0]=p[rgba?2:0];dst[1]=p[1];dst[2]=p[rgba?0:2];}
+            dst[3]=255;
+        }
+    }
+    ctx->Unmap(staging.Get(),0);
+    wchar_t temp[MAX_PATH]{},dir[MAX_PATH+64]{},path[MAX_PATH+160]{};
+    DWORD n=GetTempPathW(_countof(temp),temp);
+    if(!n || n>=_countof(temp) || swprintf_s(dir,L"%lsanomaly_ngx_lens_rc23_%lu",temp,GetCurrentProcessId())<0)return;
+    if(!CreateDirectoryW(dir,nullptr) && GetLastError()!=ERROR_ALREADY_EXISTS)return;
+    if(swprintf_s(path,L"%ls\\mode%u_alloc%d_gen%lld_frame%u_%ls.bmp",dir,g_mpScopeExperiment,g_srStartupMode,c.generation,c.frame,stage)<0)return;
+    const bool ok=MpScopeWriteEvidence(path,bytes.data(),DWORD(bytes.size()));
+    MpResolutionTrace(L"MP_LENS_PIXEL stage=%ls frame=%u gen=%lld alloc=%d size=%ux%u format=%u tex=%p saved=%d",stage,c.frame,c.generation,g_srStartupMode,d.Width,d.Height,unsigned(d.Format),tex,ok?1:0);
+}
+struct MpLensPixelDrawState {
+    bool captured=false;
+    ComPtr<ID3D11PixelShader> original;
+};
+static MpLensPixelDrawState MpLensPixelBegin(ID3D11DeviceContext* ctx,void* caller,UINT count,bool matchedDepth=false) {
+    MpLensPixelDrawState state;
+    if(!MpLensPixelEnabled() || !g_releaseDiagnosticsEnabled || g_gammaNativeTrialActive || !ctx || ctx!=g_ngxContext ||
+       GetCurrentThreadId()!=g_renderTid || t_mpInsideEngineComposite || !g_srLatestCompletedRenderer ||
+       InterlockedCompareExchange(&g_srConstructorBusy,0,0))return state;
+    auto& c=g_mpLensPixels;
+    if(c.generation!=g_srTransitionGeneration){c=MpLensPixelCapture{};c.generation=g_srTransitionGeneration;}
+    // Avoid recording menu/renderer churn, and at most one aimed frame per mode
+    // for this process. Native DLAA reference is never recolored.
+    static unsigned capturedModes=0;
+    const unsigned modeBit=g_srStartupMode==0?1u:2u;
+    if(c.attempted || (capturedModes&modeBit))return state;
+    const auto ret=reinterpret_cast<uintptr_t>(caller);
+    if(count!=168 && !(ret>=g_moduleBase && ret-g_moduleBase==0x2F61F5))return state;
+    ComPtr<ID3D11PixelShader> ps;ctx->PSGetShader(ps.GetAddressOf(),nullptr,nullptr);
+    MpScopeShaderTag tag{};
+    if(!MpReadScopeShaderTag(ps.Get(),tag) || tag.bytecodeHash!=0x437D2F45C1FE9169ULL || !(tag.usedFlags&2))return state;
+    if(++c.draws!=1 && c.draws%30!=0)return state;
+    float hud=0.f;
+    if(!MpReadScopeGate(ctx,tag.hudBuffer,tag.hudOffset,hud) || !(hud>=0.95f && hud<=1.05f))return state;
+    ComPtr<ID3D11RenderTargetView> rt;ComPtr<ID3D11DepthStencilView> ds;
+    ctx->OMGetRenderTargets(1,rt.GetAddressOf(),ds.GetAddressOf());
+    c.target=MpLensPixelTexture(rt.Get());
+    if(!c.target)return state;
+    c.frame=ReadEngineFrame();if(!c.frame){c.target.Reset();return state;}
+    c.world=g_srFrameHooks;c.attempted=true;c.armed=true;capturedModes|=modeBit;
+    state.captured=true;
+    D3D11_TEXTURE2D_DESC td{},dd{};c.target->GetDesc(&td);
+    auto depth=MpLensPixelTexture(ds.Get());if(depth)depth->GetDesc(&dd);
+    ComPtr<ID3D11DepthStencilState> depthState;UINT stencilRef=0;ctx->OMGetDepthStencilState(depthState.GetAddressOf(),&stencilRef);
+    D3D11_DEPTH_STENCIL_DESC dsDesc{};if(depthState)depthState->GetDesc(&dsDesc);else{dsDesc.DepthEnable=TRUE;dsDesc.DepthWriteMask=D3D11_DEPTH_WRITE_MASK_ALL;dsDesc.DepthFunc=D3D11_COMPARISON_LESS;}
+    D3D11_VIEWPORT vp{};UINT vpCount=1;ctx->RSGetViewports(&vpCount,&vp);
+    MpResolutionTrace(L"MP_LENS_PIXEL_ARM mode=%u alloc=%d gen=%lld frame=%u hud=%.4f count=%u target=%p %ux%u/f%u depth=%ux%u/f%u depth_enable=%d depth_func=%u depth_write=%u stencil=%d stencil_ref=%u vp=%.0fx%.0f matched_depth=%d",g_mpScopeExperiment,g_srStartupMode,c.generation,c.frame,hud,count,c.target.Get(),td.Width,td.Height,unsigned(td.Format),dd.Width,dd.Height,unsigned(dd.Format),dsDesc.DepthEnable,unsigned(dsDesc.DepthFunc),unsigned(dsDesc.DepthWriteMask),dsDesc.StencilEnable,stencilRef,vp.Width,vp.Height,matchedDepth?1:0);
+    ComPtr<ID3D11ShaderResourceView> input;ctx->PSGetShaderResources(4,1,input.GetAddressOf());
+    auto inputTexture=MpLensPixelTexture(input.Get());
+    MpLensDumpPixels(ctx,inputTexture.Get(),L"01_lens_t4");
+    MpLensDumpPixels(ctx,c.target.Get(),L"02_lens_before");
+    if(MpLensMrtDepthEnabled()){
+        ID3D11RenderTargetView* views[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+        ctx->OMGetRenderTargets(_countof(views),views,nullptr);
+        for(UINT i=0;i<_countof(views);++i){
+            if(!views[i])continue;
+            if(i){c.extraTargets[i-1]=MpLensPixelTexture(views[i]);wchar_t stage[64]{};
+                swprintf_s(stage,L"02_mrt%u_before",i);MpLensDumpPixels(ctx,c.extraTargets[i-1].Get(),stage);}
+            views[i]->Release();
+        }
+    }
+    const bool canaryRequested=(g_mpScopeExperiment==12 && g_srStartupMode!=0 && g_activeMode==g_srStartupMode && g_srScaleReady &&
+       InterlockedCompareExchange(&g_srGlobalsReduced,0,0)) || (g_mpScopeExperiment==16 && matchedDepth);
+    if(canaryRequested && g_mpOriginalCreatePixelShader){
+        // No input signature, same single SV_Target0 output as captured lens.
+        // Preserve raster, blend, depth/stencil and the original geometry draw.
+        const char hlsl[]="float4 main() : SV_Target0 { return float4(1,0,1,1); }";
+        ComPtr<ID3DBlob> blob;ComPtr<ID3D11PixelShader> canary;
+        ComPtr<ID3D11Device> device;ctx->GetDevice(device.GetAddressOf());
+        if(device && SUCCEEDED(D3DCompile(hlsl,sizeof(hlsl)-1,"rc21_lens_canary",nullptr,nullptr,"main","ps_5_0",0,0,blob.GetAddressOf(),nullptr)) && blob &&
+           SUCCEEDED(g_mpOriginalCreatePixelShader(device.Get(),blob->GetBufferPointer(),blob->GetBufferSize(),nullptr,canary.GetAddressOf())) && canary){
+            // Preserve dynamic-linkage instances: do not override if present.
+            ID3D11ClassInstance* instances[256]{};UINT instanceCount=_countof(instances);ComPtr<ID3D11PixelShader> current;
+            ctx->PSGetShader(current.GetAddressOf(),instances,&instanceCount);
+            for(UINT i=0;i<std::min(instanceCount,UINT(_countof(instances)));++i)if(instances[i])instances[i]->Release();
+            if(!instanceCount && current.Get()==ps.Get()){
+                ctx->PSSetShader(canary.Get(),nullptr,0);
+                ComPtr<ID3D11PixelShader> bound;ctx->PSGetShader(bound.GetAddressOf(),nullptr,nullptr);
+                if(bound.Get()==canary.Get())state.original=ps;
+                else ctx->PSSetShader(ps.Get(),nullptr,0);
+            }
+        }
+        MpResolutionTrace(L"MP_LENS_PIXEL_CANARY frame=%u bound=%d original_depth_and_blend=1",c.frame,state.original?1:0);
+    }
+    return state;
+}
+static void MpLensPixelEnd(ID3D11DeviceContext* ctx,const MpLensPixelDrawState& state) {
+    if(!state.captured)return;
+    if(state.original)ctx->PSSetShader(state.original.Get(),nullptr,0);
+    MpLensDumpPixels(ctx,g_mpLensPixels.target.Get(),L"03_lens_after");
+    g_mpLensPixels.target.Reset();
+    for(UINT i=0;i<_countof(g_mpLensPixels.extraTargets);++i){
+        auto& t=g_mpLensPixels.extraTargets[i];if(!t)continue;
+        wchar_t stage[64]{};swprintf_s(stage,L"03_mrt%u_after",i+1);
+        MpLensDumpPixels(ctx,t.Get(),stage);t.Reset();
+    }
+}
+static void MpLensPixelNgx(ID3D11DeviceContext* ctx,ID3D11Texture2D* tex,unsigned frame,bool after) {
+    if(!MpLensPixelPending(ctx,frame))return;
+    bool& done=after?g_mpLensPixels.postNgx:g_mpLensPixels.preNgx;
+    if(done)return;done=true;
+    MpLensDumpPixels(ctx,tex,after?L"05_ngx_output":L"04_combined_pre_ngx");
+}
+static void MpLensPixelFinal(ID3D11DeviceContext* ctx,UINT count) {
+    if(!MpLensPixelPending(ctx,ReadEngineFrame()) || g_mpLensPixels.finalDone || count!=6 || !t_mpInsideEngineComposite)return;
+    ComPtr<ID3D11RenderTargetView> rt;ctx->OMGetRenderTargets(1,rt.GetAddressOf(),nullptr);
+    auto tex=MpLensPixelTexture(rt.Get());if(!tex)return;
+    ComPtr<IDXGIResource> dxgi;DXGI_USAGE usage=0;
+    if(FAILED(tex.As(&dxgi)) || !dxgi || FAILED(dxgi->GetUsage(&usage)) || !(usage&DXGI_USAGE_BACK_BUFFER))return;
+    g_mpLensPixels.finalDone=true;
+    MpLensDumpPixels(ctx,tex.Get(),L"06_backbuffer_composite");
+    g_mpLensPixels.armed=false;
+}
+
+// rc23: the exact S3DS lens can use MRTs. Preserve all attachments and report
+// every admission failure for this shader, rather than silently skipping it.
+struct MpLensMrtDepthState {
+    ComPtr<ID3D11RenderTargetView> views[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    ComPtr<ID3D11DepthStencilView> original;
+    UINT count=0;
+    bool applied=false;
+};
+static void MpLensMrtDepthEnd(ID3D11DeviceContext* ctx,const MpLensMrtDepthState& s) {
+    if(!s.applied)return;
+    ID3D11RenderTargetView* raw[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+    for(UINT i=0;i<s.count;++i)raw[i]=s.views[i].Get();
+    g_originalOMSetRenderTargets(ctx,s.count,raw,s.original.Get());
+}
+static MpLensMrtDepthState MpLensMrtDepthBegin(ID3D11DeviceContext* ctx,void* caller,UINT count) {
+    MpLensMrtDepthState s;
+    if(!MpLensMrtDepthEnabled() || g_gammaNativeTrialActive || !ctx || ctx!=g_ngxContext || GetCurrentThreadId()!=g_renderTid)return s;
+    const auto ret=reinterpret_cast<uintptr_t>(caller);
+    if(count!=168 && !(ret>=g_moduleBase && ret-g_moduleBase==0x2F61F5))return s;
+    ComPtr<ID3D11PixelShader> ps;ctx->PSGetShader(ps.GetAddressOf(),nullptr,nullptr);
+    MpScopeShaderTag tag{};
+    if(!MpReadScopeShaderTag(ps.Get(),tag) || tag.bytecodeHash!=0x437D2F45C1FE9169ULL || !(tag.usedFlags&2))return s;
+    // No changes in DLAA. Capture mode 11 is the clean native reference.
+    if(g_srStartupMode==0)return s;
+    static LONG64 generation=-1;static unsigned n=0,applied=0;
+    static const wchar_t* previousReason=nullptr;
+    if(generation!=g_srTransitionGeneration){generation=g_srTransitionGeneration;n=applied=0;previousReason=nullptr;}
+    ++n;
+    const auto reject=[&](const wchar_t* why){
+        if(n<=8 || n%120==0 || !previousReason || wcscmp(previousReason,why)!=0)
+            MpResolutionTrace(L"MP_LENS_MRT_REJECT mode=%u gen=%lld frame=%u n=%u count=%u rt_count=%u reason=%ls active=%d alloc=%d reduced=%d inside=%d",g_mpScopeExperiment,generation,ReadEngineFrame(),n,count,s.count,why,g_activeMode,g_srStartupMode,InterlockedCompareExchange(&g_srGlobalsReduced,0,0),InterlockedCompareExchange(&g_srFrameInside,0,0));
+        previousReason=why;
+    };
+    if(!g_originalOMSetRenderTargets || !g_ngxDevice || !g_srLatestCompletedRenderer){reject(L"missing_context_or_renderer");return s;}
+    if(!g_srScaleReady || g_activeMode!=g_srStartupMode || !g_evaluationEnabled || g_fatalEvaluationError){reject(L"mode_or_evaluation");return s;}
+    if(t_mpInsideEngineComposite || InterlockedCompareExchange(&g_srConstructorBusy,0,0)){reject(L"composite_or_ctor");return s;}
+    ID3D11RenderTargetView* raw[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+    ctx->OMGetRenderTargets(_countof(raw),raw,s.original.GetAddressOf());
+    for(UINT i=0;i<_countof(raw);++i){s.views[i].Attach(raw[i]);if(raw[i])s.count=i+1;}
+    if(!raw[0] || !s.original){reject(L"no_color0_or_depth");return s;}
+    auto color=MpLensPixelTexture(raw[0]);auto oldDepth=MpLensPixelTexture(s.original.Get());
+    if(!color || !oldDepth){reject(L"not_texture2d");return s;}
+    void* renderer=reinterpret_cast<void*>(g_srLatestCompletedRenderer);
+    if(color.Get()!=GetMpTextureFromSlot(renderer,0x468)){reject(L"color0_not_generic0");return s;}
+    D3D11_TEXTURE2D_DESC cd{},od{};color->GetDesc(&cd);oldDepth->GetDesc(&od);
+    if(cd.Width!=g_srStartupW || cd.Height!=g_srStartupH || cd.SampleDesc.Count!=1 || cd.ArraySize!=1){reject(L"color0_not_scene_size");return s;}
+    if(od.Width!=g_srDisplayStartupW || od.Height!=g_srDisplayStartupH || od.SampleDesc.Count!=1 || od.ArraySize!=1 || (od.Width==cd.Width && od.Height==cd.Height)){reject(L"depth_not_native_size");return s;}
+    for(UINT i=0;i<s.count;++i){
+        if(!raw[i])continue;
+        auto t=MpLensPixelTexture(raw[i]);D3D11_TEXTURE2D_DESC td{};D3D11_RENDER_TARGET_VIEW_DESC rv{};
+        raw[i]->GetDesc(&rv);if(t)t->GetDesc(&td);
+        if(n<=3 || n%120==0)MpResolutionTrace(L"MP_LENS_MRT_VIEW frame=%u slot=%u texture=%p size=%ux%u format=%u mip=%u",ReadEngineFrame(),i,t.Get(),td.Width,td.Height,unsigned(rv.Format),rv.ViewDimension==D3D11_RTV_DIMENSION_TEXTURE2D?rv.Texture2D.MipSlice:UINT(-1));
+        if(!t || rv.ViewDimension!=D3D11_RTV_DIMENSION_TEXTURE2D || rv.Texture2D.MipSlice!=0 || td.Width!=cd.Width || td.Height!=cd.Height || td.ArraySize!=1 || td.SampleDesc.Count!=1){reject(L"incompatible_mrt_view");return s;}
+    }
+    D3D11_DEPTH_STENCIL_VIEW_DESC dv{};s.original->GetDesc(&dv);
+    if(dv.ViewDimension!=D3D11_DSV_DIMENSION_TEXTURE2D || dv.Texture2D.MipSlice!=0 || dv.Format!=DXGI_FORMAT_D24_UNORM_S8_UINT){reject(L"native_dsv_format");return s;}
+    ComPtr<ID3D11DepthStencilState> ds;UINT ref=0;ctx->OMGetDepthStencilState(ds.GetAddressOf(),&ref);
+    if(!ds){reject(L"default_depth_state");return s;}
+    D3D11_DEPTH_STENCIL_DESC desc{};ds->GetDesc(&desc);
+    if(desc.DepthEnable && desc.DepthWriteMask!=D3D11_DEPTH_WRITE_MASK_ZERO){reject(L"depth_writer");return s;}
+    const auto keep=[](const D3D11_DEPTH_STENCILOP_DESC& op){return op.StencilFailOp==D3D11_STENCIL_OP_KEEP && op.StencilDepthFailOp==D3D11_STENCIL_OP_KEEP && op.StencilPassOp==D3D11_STENCIL_OP_KEEP;};
+    const bool stencilWrites=desc.StencilEnable && desc.StencilWriteMask && !(keep(desc.FrontFace)&&keep(desc.BackFace)) && !(dv.Flags&D3D11_DSV_READ_ONLY_STENCIL);
+    if(!desc.DepthEnable && !desc.StencilEnable){reject(L"no_depth_or_stencil_test");return s;}
+    auto* reduced=GetMpTextureFromSlot(renderer,kDepthSlot);
+    if(!reduced || reduced==oldDepth.Get()){reject(L"missing_scene_depth");return s;}
+    D3D11_TEXTURE2D_DESC rd{};reduced->GetDesc(&rd);
+    if(rd.Width!=cd.Width || rd.Height!=cd.Height || rd.ArraySize!=1 || rd.MipLevels!=1 || rd.SampleDesc.Count!=1 || !(rd.BindFlags&D3D11_BIND_DEPTH_STENCIL) || (rd.Format!=DXGI_FORMAT_R24G8_TYPELESS && rd.Format!=DXGI_FORMAT_D24_UNORM_S8_UINT)){reject(L"scene_depth_incompatible");return s;}
+    ID3D11UnorderedAccessView* uavs[D3D11_1_UAV_SLOT_COUNT]{};
+    const UINT slots=g_ngxDevice->GetFeatureLevel()>=D3D_FEATURE_LEVEL_11_1?UINT(_countof(uavs)):UINT(D3D11_PS_CS_UAV_REGISTER_COUNT);
+    ctx->OMGetRenderTargetsAndUnorderedAccessViews(0,nullptr,nullptr,0,slots,uavs);
+    bool hasUav=false;for(UINT i=0;i<slots;++i)if(uavs[i]){hasUav=true;uavs[i]->Release();}
+    if(hasUav){reject(L"om_uav");return s;}
+    // Preserve intended stencil writes on the exact lens only. Depth remains
+    // read-only; refuse stencil-plane SRV conflicts rather than unbind inputs.
+    if(stencilWrites){
+        const auto conflicts=[&](auto getter){
+            ID3D11ShaderResourceView* srvs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT]{};
+            (ctx->*getter)(0,_countof(srvs),srvs);
+            bool conflict=false;
+            for(auto* v:srvs)if(v){auto t=MpLensPixelTexture(v);D3D11_SHADER_RESOURCE_VIEW_DESC d{};v->GetDesc(&d);if(t.Get()==reduced && d.Format!=DXGI_FORMAT_R24_UNORM_X8_TYPELESS)conflict=true;v->Release();}
+            return conflict;
+        };
+        if(conflicts(&ID3D11DeviceContext::VSGetShaderResources) || conflicts(&ID3D11DeviceContext::PSGetShaderResources) || conflicts(&ID3D11DeviceContext::GSGetShaderResources) || conflicts(&ID3D11DeviceContext::HSGetShaderResources) || conflicts(&ID3D11DeviceContext::DSGetShaderResources) || conflicts(&ID3D11DeviceContext::CSGetShaderResources)){reject(L"stencil_srv_conflict");return s;}
+    }
+    dv.Flags=D3D11_DSV_READ_ONLY_DEPTH|(stencilWrites?0u:UINT(D3D11_DSV_READ_ONLY_STENCIL));
+    static ComPtr<ID3D11DepthStencilView> replacement;static LONG64 cachedGen=-1;static ID3D11Texture2D* identity=nullptr;static UINT flags=0;
+    if(!replacement || cachedGen!=generation || identity!=reduced || flags!=dv.Flags){
+        replacement.Reset();identity=nullptr;
+        if(FAILED(g_ngxDevice->CreateDepthStencilView(reduced,&dv,replacement.GetAddressOf())) || !replacement){reject(L"create_scene_dsv");return s;}
+        cachedGen=generation;identity=reduced;flags=dv.Flags;
+    }
+    g_originalOMSetRenderTargets(ctx,s.count,raw,replacement.Get());
+    ID3D11RenderTargetView* bound[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};ComPtr<ID3D11DepthStencilView> boundDepth;
+    ctx->OMGetRenderTargets(_countof(bound),bound,boundDepth.GetAddressOf());
+    bool verified=boundDepth.Get()==replacement.Get();
+    for(UINT i=0;i<_countof(bound);++i){if(bound[i]!=raw[i])verified=false;if(bound[i])bound[i]->Release();}
+    if(!verified){g_originalOMSetRenderTargets(ctx,s.count,raw,s.original.Get());reject(L"binding_not_verified");return s;}
+    s.applied=true;previousReason=nullptr;++applied;
+    if(applied<=8 || applied%120==0)MpResolutionTrace(L"MP_LENS_MRT_BOUND mode=%u gen=%lld frame=%u n=%u applied=%u rt_count=%u old_depth=%ux%u new_depth=%ux%u stencil_ref=%u stencil_writes=%d stencil_readmask=%u stencil_writemask=%u front_func=%u back_func=%u depth_func=%u verified=1",g_mpScopeExperiment,generation,ReadEngineFrame(),n,applied,s.count,od.Width,od.Height,rd.Width,rd.Height,ref,stencilWrites?1:0,UINT(desc.StencilReadMask),UINT(desc.StencilWriteMask),UINT(desc.FrontFace.StencilFunc),UINT(desc.BackFace.StencilFunc),UINT(desc.DepthFunc));
+    return s;
+}
+
+// rc22: a size-correct DSV for a reduced color draw. Keep the engine's
+// original depth comparison, stencil reference/operations and all shader inputs.
+// Only read-only depth/stencil draws qualify; never redirect a depth producer.
+struct MpDepthPairState {
+    ComPtr<ID3D11RenderTargetView> target;
+    ComPtr<ID3D11DepthStencilView> original;
+};
+static MpDepthPairState MpDepthPairBegin(ID3D11DeviceContext* ctx,void* caller,UINT count) {
+    MpDepthPairState state;
+    if(!MpDepthPairEnabled() || g_gammaNativeTrialActive || !ctx || ctx!=g_ngxContext ||
+       GetCurrentThreadId()!=g_renderTid || !g_originalOMSetRenderTargets || !g_ngxDevice ||
+       !g_srScaleReady || g_srStartupMode==0 || g_activeMode!=g_srStartupMode ||
+       !g_evaluationEnabled || g_fatalEvaluationError || t_mpInsideEngineComposite ||
+       !g_srLatestCompletedRenderer || InterlockedCompareExchange(&g_srConstructorBusy,0,0) ||
+       !InterlockedCompareExchange(&g_srGlobalsReduced,0,0) ||
+       !InterlockedCompareExchange(&g_srFrameInside,0,0))return state;
+    const auto ret=reinterpret_cast<uintptr_t>(caller);
+    const bool lensCandidate=count==168 || (ret>=g_moduleBase && ret-g_moduleBase==0x2F61F5);
+    bool lens=false;
+    if(lensCandidate){
+        ComPtr<ID3D11PixelShader> ps;ctx->PSGetShader(ps.GetAddressOf(),nullptr,nullptr);
+        MpScopeShaderTag tag{};
+        lens=MpReadScopeShaderTag(ps.Get(),tag) && tag.bytecodeHash==0x437D2F45C1FE9169ULL && (tag.usedFlags&2);
+    }
+    if(g_mpScopeExperiment==13 && !lens)return state;
+    ID3D11RenderTargetView* targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+    ComPtr<ID3D11DepthStencilView> original;
+    ctx->OMGetRenderTargets(_countof(targets),targets,original.GetAddressOf());
+    ComPtr<ID3D11RenderTargetView> target;target.Attach(targets[0]);
+    bool mrt=false;for(UINT i=1;i<_countof(targets);++i)if(targets[i]){mrt=true;targets[i]->Release();}
+    if(!target || !original || mrt)return state;
+    auto color=MpLensPixelTexture(target.Get());auto oldDepth=MpLensPixelTexture(original.Get());
+    if(!color || !oldDepth)return state;
+    void* renderer=reinterpret_cast<void*>(g_srLatestCompletedRenderer);
+    const bool generic0=color.Get()==GetMpTextureFromSlot(renderer,0x468);
+    const bool sceneTarget=generic0 || color.Get()==GetMpTextureFromSlot(renderer,0x470) || color.Get()==GetMpTextureFromSlot(renderer,kColorSlot);
+    if(!sceneTarget || (g_mpScopeExperiment==13 && !generic0))return state;
+    D3D11_TEXTURE2D_DESC cd{},od{};color->GetDesc(&cd);oldDepth->GetDesc(&od);
+    if(cd.Width!=g_srStartupW || cd.Height!=g_srStartupH || od.Width!=g_srDisplayStartupW || od.Height!=g_srDisplayStartupH ||
+       cd.Width==od.Width || cd.SampleDesc.Count!=1 || od.SampleDesc.Count!=1 || cd.ArraySize!=1 || od.ArraySize!=1)return state;
+    static unsigned rejected=0,applied=0;
+    auto reject=[&](const wchar_t* why){if(lens && (++rejected<=8 || rejected%120==0))
+        MpResolutionTrace(L"MP_DEPTH_PAIR_REJECT mode=%u frame=%u reason=%ls n=%u",g_mpScopeExperiment,ReadEngineFrame(),why,rejected);};
+    D3D11_RENDER_TARGET_VIEW_DESC rv{};target->GetDesc(&rv);
+    D3D11_DEPTH_STENCIL_VIEW_DESC dv{};original->GetDesc(&dv);
+    if(rv.ViewDimension!=D3D11_RTV_DIMENSION_TEXTURE2D || rv.Texture2D.MipSlice!=0 ||
+       dv.ViewDimension!=D3D11_DSV_DIMENSION_TEXTURE2D || dv.Texture2D.MipSlice!=0 || dv.Format!=DXGI_FORMAT_D24_UNORM_S8_UINT){reject(L"view_format");return state;}
+    ComPtr<ID3D11DepthStencilState> ds;UINT ref=0;ctx->OMGetDepthStencilState(ds.GetAddressOf(),&ref);
+    D3D11_DEPTH_STENCIL_DESC desc{};if(!ds){reject(L"default_depth_state");return state;}ds->GetDesc(&desc);
+    const auto keep=[](const D3D11_DEPTH_STENCILOP_DESC& op){return op.StencilFailOp==D3D11_STENCIL_OP_KEEP && op.StencilDepthFailOp==D3D11_STENCIL_OP_KEEP && op.StencilPassOp==D3D11_STENCIL_OP_KEEP;};
+    if((desc.DepthEnable && desc.DepthWriteMask!=D3D11_DEPTH_WRITE_MASK_ZERO) ||
+       (desc.StencilEnable && desc.StencilWriteMask && !(keep(desc.FrontFace)&&keep(desc.BackFace)))){reject(L"depth_or_stencil_writer");return state;}
+    if(!desc.DepthEnable && !desc.StencilEnable)return state;
+    // Read-only on both aspects prevents DSV/SRV hazards and protects the
+    // engine's NGX depth resource. Do not replace it with a cleared buffer.
+    auto* reduced=GetMpTextureFromSlot(renderer,kDepthSlot);
+    if(!reduced || reduced==oldDepth.Get()){reject(L"missing_scene_depth");return state;}
+    D3D11_TEXTURE2D_DESC rd{};reduced->GetDesc(&rd);
+    if(rd.Width!=cd.Width || rd.Height!=cd.Height || rd.ArraySize!=1 || rd.MipLevels!=1 || rd.SampleDesc.Count!=1 ||
+       !(rd.BindFlags&D3D11_BIND_DEPTH_STENCIL) || (rd.Format!=DXGI_FORMAT_R24G8_TYPELESS && rd.Format!=DXGI_FORMAT_D24_UNORM_S8_UINT)){reject(L"scene_depth_incompatible");return state;}
+    // OMSetRenderTargets can clear active OM UAV bindings. Refuse those draws.
+    ID3D11UnorderedAccessView* uavs[D3D11_1_UAV_SLOT_COUNT]{};
+    const UINT slots=g_ngxDevice->GetFeatureLevel()>=D3D_FEATURE_LEVEL_11_1?UINT(_countof(uavs)):UINT(D3D11_PS_CS_UAV_REGISTER_COUNT);
+    ctx->OMGetRenderTargetsAndUnorderedAccessViews(0,nullptr,nullptr,0,slots,uavs);
+    bool hasUav=false;for(UINT i=0;i<slots;++i)if(uavs[i]){hasUav=true;uavs[i]->Release();}
+    if(hasUav){reject(L"om_uav");return state;}
+    static ComPtr<ID3D11DepthStencilView> replacement;
+    static LONG64 generation=-1;
+    static ID3D11Texture2D* identity=nullptr;
+    dv.Flags=D3D11_DSV_READ_ONLY_DEPTH|D3D11_DSV_READ_ONLY_STENCIL;
+    if(!replacement || generation!=g_srTransitionGeneration || identity!=reduced){
+        replacement.Reset();identity=nullptr;
+        const HRESULT hr=g_ngxDevice->CreateDepthStencilView(reduced,&dv,replacement.GetAddressOf());
+        if(FAILED(hr) || !replacement){reject(L"create_readonly_dsv");return state;}
+        generation=g_srTransitionGeneration;identity=reduced;
+    }
+    auto* raw=target.Get();g_originalOMSetRenderTargets(ctx,1,&raw,replacement.Get());
+    ComPtr<ID3D11RenderTargetView> boundTarget;ComPtr<ID3D11DepthStencilView> boundDepth;
+    ctx->OMGetRenderTargets(1,boundTarget.GetAddressOf(),boundDepth.GetAddressOf());
+    if(boundTarget.Get()!=raw || boundDepth.Get()!=replacement.Get()){
+        g_originalOMSetRenderTargets(ctx,1,&raw,original.Get());reject(L"binding_not_verified");return state;
+    }
+    state.target=target;state.original=original;
+    ++applied;
+    static unsigned lensApplied=0;const unsigned ln=lens?++lensApplied:0;
+    if(applied<=8 || applied%1200==0 || (lens&&(ln<=8 || ln%120==0)))
+        MpResolutionTrace(L"MP_DEPTH_PAIR_BOUND mode=%u frame=%u n=%u lens=%d lens_n=%u rva=0x%llX count=%u color=%ux%u old_depth=%ux%u new_depth=%ux%u stencil_ref=%u read_only=1 verified=1",
+            g_mpScopeExperiment,ReadEngineFrame(),applied,lens?1:0,ln,ret>=g_moduleBase?static_cast<unsigned long long>(ret-g_moduleBase):0ULL,count,cd.Width,cd.Height,od.Width,od.Height,rd.Width,rd.Height,ref);
+    return state;
+}
+static void MpDepthPairEnd(ID3D11DeviceContext* ctx,const MpDepthPairState& state){
+    if(!state.original)return;
+    auto* raw=state.target.Get();g_originalOMSetRenderTargets(ctx,1,&raw,state.original.Get());
+}
+
 static void STDMETHODCALLTYPE HookDrawIndexed(ID3D11DeviceContext* ctx,UINT indexCount,
     UINT startIndex,INT baseVertex) {
+    if(t_mpLateEvaluating) { if(g_originalDrawIndexed) g_originalDrawIndexed(ctx,indexCount,startIndex,baseVertex); return; }
     V083HotHookScope v083Hot(kV083DrawIndexed);
+    ScopeTraceCandidate(ctx,true,indexCount,_ReturnAddress(),
+        g_uiPassKnownColor,g_uiPassKnownScope);
+    const int scopeImageSlot=MpInspectScopeShader(ctx,_ReturnAddress(),true,indexCount);
+    MpCaptureOverlay(ctx,_ReturnAddress(),indexCount,startIndex,baseVertex,scopeImageSlot);
+    MpTracePostFxAnchor(ctx,_ReturnAddress(),indexCount);
+    MpTracePostFxDraw(ctx,_ReturnAddress(),true,indexCount);
     PauseDiagTraceDraw(ctx,_ReturnAddress(),true,indexCount);
     TraceMenuActivitySprite(ctx,_ReturnAddress(),true,indexCount);
     if(g_uiPassTraceEnabled && InterlockedCompareExchange(&g_uiPassDrawBudget,0,0)>0 &&
@@ -3117,15 +5224,335 @@ static void STDMETHODCALLTYPE HookDrawIndexed(ID3D11DeviceContext* ctx,UINT inde
     D3D11_VIEWPORT saved{};
     const bool temporary=ScopedPauseUiViewportBegin(ctx,_ReturnAddress(),true,indexCount,saved);
     auto inputSwap=PauseSidecarCompositeBegin(ctx,_ReturnAddress(),indexCount);
+    // DLSS: do not touch earlier scope/postprocess draws. Substitute t1 only
+    // for the verified final draw, then restore it immediately afterward.
+    // Never inherit an authenticated control pass from a prior/nested draw.
+    MpTryLatePostFxEvaluate(ctx,indexCount);
+    const bool scopedNgx=MpBindNgxAtFinalDraw(ctx,indexCount);
+    // GAMMA-style verified output correction: per draw, not per renderer hook.
+    const auto raster=MpBeginBackbufferRaster(ctx,indexCount,_ReturnAddress());
+    const auto lensMrt=MpLensMrtDepthBegin(ctx,_ReturnAddress(),indexCount);
+    const auto lensPixels=MpLensPixelBegin(ctx,_ReturnAddress(),indexCount,lensMrt.applied);
+    const auto lensHistory=MpLensHistoryBegin(ctx,_ReturnAddress(),indexCount);
+    const auto depthPair=MpDepthPairBegin(ctx,_ReturnAddress(),indexCount);
     if(g_originalDrawIndexed) g_originalDrawIndexed(ctx,indexCount,startIndex,baseVertex);
+    MpLensHistoryEnd(ctx,lensHistory);
+    MpDepthPairEnd(ctx,depthPair);
+    MpLensPixelEnd(ctx,lensPixels);
+    MpLensMrtDepthEnd(ctx,lensMrt);
+    if(MpLensPixelEnabled())MpLensPixelFinal(ctx,indexCount);
+    MpEndBackbufferRaster(ctx,raster);
+    if(scopedNgx)RestoreCompositeShaderBindings();
     PauseSidecarCompositeEnd(ctx,inputSwap);
     if(temporary && g_originalRSSetViewports) g_originalRSSetViewports(ctx,1,&saved);
 }
 
+// Read-only scope-related D3D11 copy trace. No new executable RVAs, GPU
+// synchronization, resource substitution or repair of unsupported copies.
+using MpCopyResourceFn=void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*,ID3D11Resource*,ID3D11Resource*);
+using MpCopyRegionFn=void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*,ID3D11Resource*,UINT,UINT,UINT,UINT,ID3D11Resource*,UINT,const D3D11_BOX*);
+static MpCopyResourceFn g_mpOriginalCopyResource=nullptr;
+static MpCopyRegionFn g_mpOriginalCopyRegion=nullptr;
+static const wchar_t* MpCopyScopeName(ID3D11Resource* r) {
+    if(r && r==static_cast<ID3D11Resource*>(g_mpScopeCopyTargets[0])) return L"scopeRT";
+    if(r && r==static_cast<ID3D11Resource*>(g_mpScopeCopyTargets[1])) return L"viewport2";
+    return L"other";
+}
+static bool MpCopyTextureDesc(ID3D11Resource* r,D3D11_TEXTURE2D_DESC& d) {
+    ID3D11Texture2D* tex=nullptr;
+    if(!r || FAILED(r->QueryInterface(__uuidof(ID3D11Texture2D),reinterpret_cast<void**>(&tex))) || !tex) return false;
+    tex->GetDesc(&d);tex->Release();return true;
+}
+static void MpTraceScopeCopy(ID3D11DeviceContext* ctx,ID3D11Resource* dst,ID3D11Resource* src,
+    bool whole,UINT dstSub,UINT x,UINT y,UINT z,UINT srcSub,const D3D11_BOX* box,void* caller) {
+    if(!g_mpScopeCopyTrace || !g_releaseDiagnosticsEnabled || ctx!=g_ngxContext ||
+       GetCurrentThreadId()!=g_renderTid || t_mpLateEvaluating ||
+       InterlockedCompareExchange(&g_srConstructorBusy,0,0)!=0 ||
+       g_mpScopeCopyGeneration!=g_srTransitionGeneration) return;
+    const wchar_t* dn=MpCopyScopeName(dst);const wchar_t* sn=MpCopyScopeName(src);
+    if(dn[0]==L'o' && sn[0]==L'o')return;
+    const uintptr_t address=reinterpret_cast<uintptr_t>(caller);
+    const uintptr_t rva=address>=g_moduleBase && address<g_moduleBase+0x2000000 ? address-g_moduleBase:0;
+    // Bounded per-call-site sampling; repeated copies cannot exhaust another site's budget.
+    struct Key {uintptr_t rva=0;unsigned kind=0;unsigned n=0;};
+    static thread_local Key keys[64]{};
+    static thread_local LONG64 generation=-1;
+    if(generation!=g_mpScopeCopyGeneration) {for(auto& k:keys)k=Key{};generation=g_mpScopeCopyGeneration;}
+    const unsigned kind=(whole?1u:2u)+(dn[0]==L's'?4u:dn[0]==L'v'?8u:0u)+(sn[0]==L's'?16u:sn[0]==L'v'?32u:0u);
+    Key* key=nullptr;
+    for(auto& k:keys) {if(k.n && k.rva==rva && k.kind==kind){key=&k;break;} if(!k.n && !key)key=&k;}
+    if(!key)return;
+    key->rva=rva;key->kind=kind;
+    const unsigned n=++key->n;if(n>8 && n%120!=0)return;
+    D3D11_TEXTURE2D_DESC d{},s{};
+    const bool known=MpCopyTextureDesc(dst,d) && MpCopyTextureDesc(src,s);
+    const bool mismatch=known && whole && (d.Width!=s.Width || d.Height!=s.Height ||
+        d.MipLevels!=s.MipLevels || d.ArraySize!=s.ArraySize || d.SampleDesc.Count!=s.SampleDesc.Count || d.SampleDesc.Quality!=s.SampleDesc.Quality);
+    MpResolutionTrace(L"MP_SCOPE_COPY frame=%u generation=%lld rva=0x%llX whole=%d n=%u src=%ls@%p %ux%u/f%u dst=%ls@%p %ux%u/f%u desc_known=%d whole_extent_mismatch=%d srcSub=%u dstSub=%u dstXYZ=%u,%u,%u box=%u,%u,%u,%u,%u,%u explicit_box=%d",
+        ReadEngineFrame(),generation,static_cast<unsigned long long>(rva),whole?1:0,n,sn,src,s.Width,s.Height,unsigned(s.Format),dn,dst,d.Width,d.Height,unsigned(d.Format),known?1:0,mismatch?1:0,srcSub,dstSub,x,y,z,
+        box?box->left:0,box?box->top:0,box?box->front:0,box?box->right:0,box?box->bottom:0,box?box->back:0,box?1:0);
+}
+// Only authenticate the actual engine copy into the renderer's temp_zb slot.
+// The observed source must be a native, non-sampleable, single-sample D24
+// depth resource. The upstream scope phase uses this exact snapshot operation.
+static bool MpSceneCopySnapshot(ID3D11DeviceContext* ctx,ID3D11Resource* dst,ID3D11Resource* src) {
+    SceneHandoffProfile p{};
+    if(!MpSceneHandoffWorld(ctx,&p) || !dst || !src || !g_ngxDevice)return false;
+    auto* renderer=p.renderer;
+    auto* temp=SceneHandoffTexture(renderer,kDepthSlot);
+    if(!temp || dst!=static_cast<ID3D11Resource*>(temp))return false;
+    D3D11_TEXTURE2D_DESC d{},s{};
+    if(!MpSceneGetTex(dst,d) || !MpSceneGetTex(src,s) || !MpSceneOneSurface(d) || !MpSceneOneSurface(s) ||
+       !MpSceneD24(d.Format) || !MpSceneD24(s.Format) || !(d.BindFlags&D3D11_BIND_DEPTH_STENCIL) ||
+       !(s.BindFlags&D3D11_BIND_DEPTH_STENCIL) || d.Width!=p.w || d.Height!=p.h)return false;
+    auto& b=g_mpSceneDepth;
+    if(b.scene && src==static_cast<ID3D11Resource*>(b.scene.Get())) {
+        if(b.clearMask==(D3D11_CLEAR_DEPTH|D3D11_CLEAR_STENCIL) && b.lastLowWorld==p.world) {
+            g_mpOriginalCopyResource(ctx,dst,src);b.lastSnapshotWorld=p.world;
+            const unsigned n=++b.snapshots;
+            if(n<=8 || n%600==0)MpResolutionTrace(L"MP_SCENE_SNAPSHOT_COPY frame=%u n=%u extent=%ux%u peer_source=1 original_destination=1",ReadEngineFrame(),n,d.Width,d.Height);
+        }
+        return true;
+    }
+    if(s.Width==d.Width && s.Height==d.Height) {
+        if(b.scene) {
+            g_mpOriginalCopyResource(ctx,dst,src);b.lastSnapshotWorld=p.world;
+            return true;
+        }
+        return false;
+    }
+    if(s.Width!=p.displayW || s.Height!=p.displayH)return false;
+    // A full native->scene D24 CopyResource is illegal. A partial box copy
+    // of a depth-stencil subresource is not a legal fix either. Never submit
+    // the known mismatched copy after this authentication.
+    if(!b.sawMismatch) {
+        b.sawMismatch=true;
+        MpResolutionTrace(L"MP_SCENE_SNAPSHOT_MISMATCH frame=%u gen=%lld source=%p %ux%u/f%u bind=0x%X temp_zb=%p %ux%u/f%u adapter=%ls",ReadEngineFrame(),b.generation,src,s.Width,s.Height,unsigned(s.Format),s.BindFlags,dst,d.Width,d.Height,unsigned(d.Format),g_gammaNativeTrialActive?L"GAMMA":L"MP");
+        // Keep the verified MP DSV-only contract. GAMMA's observed typeless
+        // DSV+SRV resource is supported only with all six SRV hooks installed.
+        const bool gammaSampleable=g_gammaNativeTrialActive && g_gammaDepthSrvHooksReady &&
+            s.Format==DXGI_FORMAT_R24G8_TYPELESS && d.Format==DXGI_FORMAT_R24G8_TYPELESS &&
+            s.BindFlags==(D3D11_BIND_DEPTH_STENCIL|D3D11_BIND_SHADER_RESOURCE);
+        if((!(s.BindFlags&D3D11_BIND_SHADER_RESOURCE) || gammaSampleable) &&
+           s.Usage==D3D11_USAGE_DEFAULT && s.CPUAccessFlags==0 && s.MiscFlags==0) {
+            ComPtr<ID3D11Device> sourceDevice,dstDevice;
+            src->GetDevice(sourceDevice.GetAddressOf());dst->GetDevice(dstDevice.GetAddressOf());
+            if(sourceDevice.Get()==g_ngxDevice && dstDevice.Get()==g_ngxDevice) {
+                D3D11_TEXTURE2D_DESC peer=d;peer.BindFlags=D3D11_BIND_DEPTH_STENCIL;
+                if(gammaSampleable)peer.BindFlags|=D3D11_BIND_SHADER_RESOURCE;
+                peer.Usage=D3D11_USAGE_DEFAULT;peer.CPUAccessFlags=0;peer.MiscFlags=0;
+                const HRESULT hr=g_ngxDevice->CreateTexture2D(&peer,nullptr,b.scene.GetAddressOf());
+                if(SUCCEEDED(hr) && b.scene && MpSceneBankView(0) &&
+                   (!gammaSampleable || GammaDepthSrvMakeViews(b.scene.Get()))) {
+                    b.native=src;b.sampleable=gammaSampleable;
+                    if(gammaSampleable)MpResolutionTrace(L"GAMMA_SCENE_DEPTH_PEER_READY frame=%u gen=%lld bind=0x%X depth_srv=1 stencil_srv=1",ReadEngineFrame(),b.generation,peer.BindFlags);
+                    MpResolutionTrace(L"MP_SCENE_BASE_CREATED frame=%u gen=%lld native=%p peer=%p scene=%ux%u wait_for_original_clear=1",ReadEngineFrame(),b.generation,src,b.scene.Get(),d.Width,d.Height);
+                } else {
+                    b.depthSrv.Reset();b.stencilSrv.Reset();b.sampleable=false;
+                    b.scene.Reset();b.views[0].Reset();
+                    MpResolutionTrace(L"MP_SCENE_BASE_UNAVAILABLE frame=%u hr=0x%08X",ReadEngineFrame(),unsigned(hr));
+                }
+            }
+        } else MpResolutionTrace(L"MP_SCENE_BASE_UNSUPPORTED frame=%u reason=sampleable_or_nondefault_source",ReadEngineFrame());
+    }
+    if(b.scene && b.native.Get()==src && b.lastBaseBindLow && b.lastLowWorld==p.world &&
+       b.clearMask==(D3D11_CLEAR_DEPTH|D3D11_CLEAR_STENCIL)) {
+        g_mpOriginalCopyResource(ctx,dst,b.scene.Get());b.lastSnapshotWorld=p.world;
+        const unsigned n=++b.snapshots;
+        if(n<=8 || n%600==0)MpResolutionTrace(L"MP_SCENE_SNAPSHOT_COPY frame=%u n=%u extent=%ux%u peer_source=1 original_destination=1",ReadEngineFrame(),n,d.Width,d.Height);
+    } else {
+        const unsigned n=++b.misses;
+        if(n<=8 || n%600==0)MpResolutionTrace(L"MP_SCENE_SNAPSHOT_WAIT frame=%u n=%u bank=%d last_low=%d clear_mask=%u last_low_world=%lld world=%lld",ReadEngineFrame(),n,b.scene?1:0,b.lastBaseBindLow?1:0,b.clearMask,b.lastLowWorld,p.world);
+    }
+    return true;
+}
+// Independently preserve a real engine whole-image transfer into a named
+// secondary viewport/scope target if the allocator made its two extents
+// different. Same-size copies remain byte-for-byte engine operations. Never
+// manufacture a scope draw or replace an image with the main NGX output.
+static bool EnsureIsolatedContext();
+struct MpScopeSpatialCopy {
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11SamplerState> sampler;
+    ComPtr<ID3D11RasterizerState> raster;
+    bool Ensure() {
+        if(device.Get()==g_ngxDevice && vs && ps && sampler && raster)return true;
+        vs.Reset();ps.Reset();sampler.Reset();raster.Reset();device.Reset();
+        static const char hlsl[]=R"HLSL(
+Texture2D<float4> Image : register(t0);
+SamplerState LinearClamp : register(s0);
+struct V { float4 position:SV_Position; float2 uv:TEXCOORD0; };
+V vs_main(uint i:SV_VertexID) { V o; o.uv=float2((i<<1)&2,i&2); o.position=float4(o.uv*float2(2,-2)+float2(-1,1),0,1); return o; }
+float4 ps_main(V i):SV_Target0 { return Image.SampleLevel(LinearClamp,i.uv,0); }
+)HLSL";
+        ComPtr<ID3DBlob> a,p;
+        if(FAILED(D3DCompile(hlsl,sizeof(hlsl)-1,nullptr,nullptr,nullptr,"vs_main","vs_5_0",0,0,a.GetAddressOf(),nullptr)) ||
+           FAILED(D3DCompile(hlsl,sizeof(hlsl)-1,nullptr,nullptr,nullptr,"ps_main","ps_5_0",0,0,p.GetAddressOf(),nullptr)))return false;
+        if(FAILED(g_ngxDevice->CreateVertexShader(a->GetBufferPointer(),a->GetBufferSize(),nullptr,vs.GetAddressOf())) ||
+           FAILED(g_ngxDevice->CreatePixelShader(p->GetBufferPointer(),p->GetBufferSize(),nullptr,ps.GetAddressOf())))return false;
+        D3D11_SAMPLER_DESC sd{};sd.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;sd.MaxAnisotropy=1;
+        sd.ComparisonFunc=D3D11_COMPARISON_NEVER;sd.MaxLOD=D3D11_FLOAT32_MAX;
+        D3D11_RASTERIZER_DESC rd{};rd.FillMode=D3D11_FILL_SOLID;rd.CullMode=D3D11_CULL_NONE;rd.DepthClipEnable=TRUE;
+        if(FAILED(g_ngxDevice->CreateSamplerState(&sd,sampler.GetAddressOf())) ||
+           FAILED(g_ngxDevice->CreateRasterizerState(&rd,raster.GetAddressOf())))return false;
+        device=g_ngxDevice;return true;
+    }
+};
+static MpScopeSpatialCopy g_mpScopeSpatialCopy;
+static bool MpScopeSpatialTransfer(ID3D11DeviceContext* ctx,ID3D11Resource* dst,ID3D11Resource* src) {
+    SceneHandoffProfile p{};
+    if(!MpSceneHandoffWorld(ctx,&p) || !dst || !src || dst==src || !g_ngxDevice)return false;
+    auto* renderer=p.renderer;
+    auto* scope=SceneHandoffTexture(renderer,0x488);
+    auto* viewport=SceneHandoffTexture(renderer,0x480);
+    const bool namedDst=dst==static_cast<ID3D11Resource*>(scope) || dst==static_cast<ID3D11Resource*>(viewport);
+    if(!namedDst)return false;
+    bool namedSrc=false;
+    for(auto slot:{0x428u,0x438u,0x468u,0x470u,0x478u,0x480u,0x488u})
+        if(src==static_cast<ID3D11Resource*>(SceneHandoffTexture(renderer,slot))){namedSrc=true;break;}
+    if(!namedSrc)return false;
+    D3D11_TEXTURE2D_DESC d{},s{};
+    if(!MpSceneGetTex(dst,d) || !MpSceneGetTex(src,s) || !MpSceneOneSurface(d) || !MpSceneOneSurface(s))return false;
+    const bool sceneToDisplay=s.Width==p.w && s.Height==p.h && d.Width==p.displayW && d.Height==p.displayH;
+    const bool displayToScene=d.Width==p.w && d.Height==p.h && s.Width==p.displayW && s.Height==p.displayH;
+    if(!sceneToDisplay && !displayToScene)return false;
+    const auto rgba=[](DXGI_FORMAT f){return f==DXGI_FORMAT_R8G8B8A8_UNORM || f==DXGI_FORMAT_R8G8B8A8_TYPELESS;};
+    if(!rgba(s.Format) || !rgba(d.Format) || !(s.BindFlags&D3D11_BIND_SHADER_RESOURCE) ||
+       !(d.BindFlags&D3D11_BIND_RENDER_TARGET) || d.Usage!=D3D11_USAGE_DEFAULT)return false;
+    ComPtr<ID3D11Device> a,b;src->GetDevice(a.GetAddressOf());dst->GetDevice(b.GetAddressOf());
+    if(a.Get()!=g_ngxDevice || b.Get()!=g_ngxDevice)return false;
+    // The recognized full-resource copy has different dimensions. If the
+    // spatial path cannot execute, do not submit an illegal CopyResource.
+    const auto reject=[&](){static unsigned n=0;if(++n<=8 || n%600==0)MpResolutionTrace(L"MP_SCOPE_SPATIAL_UNAVAILABLE frame=%u n=%u src=%ux%u dst=%ux%u",ReadEngineFrame(),n,s.Width,s.Height,d.Width,d.Height);return true;};
+    if((g_gammaNativeTrialActive?!GammaSceneHandoffSpatialReady():
+       (!g_originalDraw || !g_originalOMSetRenderTargets || !g_originalRSSetViewports || !g_originalPSSetShaderResources)) || !EnsureIsolatedContext() || !g_mpScopeSpatialCopy.Ensure())return reject();
+    ComPtr<ID3D11ShaderResourceView> sv;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd{};sd.Format=DXGI_FORMAT_R8G8B8A8_UNORM;sd.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;sd.Texture2D.MipLevels=1;
+    ComPtr<ID3D11RenderTargetView> rv;
+    D3D11_RENDER_TARGET_VIEW_DESC rd{};rd.Format=DXGI_FORMAT_R8G8B8A8_UNORM;rd.ViewDimension=D3D11_RTV_DIMENSION_TEXTURE2D;
+    if(FAILED(g_ngxDevice->CreateShaderResourceView(src,&sd,sv.GetAddressOf())) ||
+       FAILED(g_ngxDevice->CreateRenderTargetView(dst,&rd,rv.GetAddressOf())))return reject();
+    ComPtr<ID3DDeviceContextState> previous;
+    const bool old=t_mpLateEvaluating;t_mpLateEvaluating=true;
+    g_context1->SwapDeviceContextState(g_isolatedState,previous.GetAddressOf());
+    if(!previous){t_mpLateEvaluating=old;return reject();}
+    ctx->ClearState();
+    auto* target=rv.Get();auto* input=sv.Get();auto* sampler=g_mpScopeSpatialCopy.sampler.Get();
+    D3D11_VIEWPORT vp{0,0,float(d.Width),float(d.Height),0,1};
+    if(g_gammaNativeTrialActive)GammaSceneHandoffSpatialTarget(ctx,target,vp);
+    else {g_originalOMSetRenderTargets(ctx,1,&target,nullptr);g_originalRSSetViewports(ctx,1,&vp);}
+    ctx->RSSetState(g_mpScopeSpatialCopy.raster.Get());
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->VSSetShader(g_mpScopeSpatialCopy.vs.Get(),nullptr,0);ctx->PSSetShader(g_mpScopeSpatialCopy.ps.Get(),nullptr,0);
+    ctx->PSSetSamplers(0,1,&sampler);
+    if(g_gammaNativeTrialActive)GammaSceneHandoffSpatialDraw(ctx,input);
+    else {
+        g_originalPSSetShaderResources(ctx,0,1,&input);
+        g_originalDraw(ctx,3,0);
+    }
+    ctx->ClearState();
+    g_context1->SwapDeviceContextState(previous.Get(),nullptr);t_mpLateEvaluating=old;
+    const HRESULT status=g_ngxDevice->GetDeviceRemovedReason();
+    static unsigned n=0;if(++n<=8 || n%600==0 || FAILED(status))MpResolutionTrace(L"MP_SCOPE_SPATIAL_COPY frame=%u n=%u src=%ux%u dst=%ux%u destination=%ls engine_source=1 state_restored=1 device=0x%08X",ReadEngineFrame(),n,s.Width,s.Height,d.Width,d.Height,dst==static_cast<ID3D11Resource*>(scope)?L"scopeRT":L"viewport2",unsigned(status));
+    return true;
+}
+
+static void STDMETHODCALLTYPE MpCopyResourceAudit(ID3D11DeviceContext* ctx,ID3D11Resource* dst,ID3D11Resource* src) {
+    MpTraceScopeCopy(ctx,dst,src,true,0,0,0,0,0,nullptr,_ReturnAddress());
+    if(MpSceneCopySnapshot(ctx,dst,src) || MpScopeSpatialTransfer(ctx,dst,src))return;
+    g_mpOriginalCopyResource(ctx,dst,src);
+}
+static void STDMETHODCALLTYPE MpCopyRegionAudit(ID3D11DeviceContext* ctx,ID3D11Resource* dst,UINT dstSub,UINT x,UINT y,UINT z,ID3D11Resource* src,UINT srcSub,const D3D11_BOX* box) {
+    MpTraceScopeCopy(ctx,dst,src,false,dstSub,x,y,z,srcSub,box,_ReturnAddress());
+    g_mpOriginalCopyRegion(ctx,dst,dstSub,x,y,z,src,srcSub,box);
+}
+static void MpInstallScopeCopyTrace(void** vtable) {
+    if(!g_mpSceneHandoffEnabled && (!g_mpScopeCopyTrace || !g_releaseDiagnosticsEnabled))return;
+    const unsigned slots[]={47,46};
+    void* detours[]={reinterpret_cast<void*>(&MpCopyResourceAudit),reinterpret_cast<void*>(&MpCopyRegionAudit)};
+    void** originals[]={reinterpret_cast<void**>(&g_mpOriginalCopyResource),reinterpret_cast<void**>(&g_mpOriginalCopyRegion)};
+    for(unsigned i=0;i<2;++i) {
+        if(i==1 && (!g_mpScopeCopyTrace || !g_releaseDiagnosticsEnabled))continue;
+        void* target=vtable[slots[i]];
+        MH_STATUS rc=target?MH_CreateHook(target,detours[i],originals[i]):MH_ERROR_NOT_EXECUTABLE;
+        if(rc==MH_OK){rc=MH_EnableHook(target);if(rc!=MH_OK)MH_RemoveHook(target);}
+        MpResolutionTrace(L"MP_SCOPE_COPY_HOOK slot=%u installed=%d status=%d read_only=%d",slots[i],rc==MH_OK?1:0,rc,(i==1 || !g_mpSceneHandoffEnabled)?1:0);
+        if(rc!=MH_OK && i==0)g_mpOriginalCopyResource=nullptr;
+    }
+}
+static void MpInstallSceneHandoff(void** vtable,bool omReady) {
+    if(!g_mpOriginalCopyResource || !omReady)return;
+    const unsigned slots[]={53,34};
+    void* detours[]={reinterpret_cast<void*>(&MpSceneClearDsv),reinterpret_cast<void*>(&MpSceneOmUav)};
+    void** originals[]={reinterpret_cast<void**>(&g_mpOriginalClearDsv),reinterpret_cast<void**>(&g_mpOriginalOmUav)};
+    bool ready=true;
+    for(unsigned i=0;i<2;++i) {
+        void* target=vtable[slots[i]];
+        MH_STATUS rc=target?MH_CreateHook(target,detours[i],originals[i]):MH_ERROR_NOT_EXECUTABLE;
+        if(rc==MH_OK){rc=MH_EnableHook(target);if(rc!=MH_OK)MH_RemoveHook(target);}
+        if(rc!=MH_OK)ready=false;
+        MpResolutionTrace(L"MP_SCENE_HANDOFF_HOOK slot=%u installed=%d status=%d",slots[i],rc==MH_OK?1:0,rc);
+    }
+    // No resource changes unless all participating hooks were installed.
+    g_mpSceneHandoffHooksReady=ready;
+    MpResolutionTrace(L"MP_SCENE_HANDOFF_READY ready=%d original_clear_and_mrt_lifetime=1",ready?1:0);
+}
+
+// rc18: cover the remaining D3D11 draw methods on the actual context vtable.
+// Only compatible direct single-instance draws participate in the existing
+// native replay. GPU-driven/indirect draws are observed, not reconstructed.
+using MpDrawIndexedInstancedFn=void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*,UINT,UINT,UINT,INT,UINT);
+using MpDrawInstancedFn=void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*,UINT,UINT,UINT,UINT);
+using MpDrawAutoFn=void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*);
+using MpDrawIndirectFn=void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*,ID3D11Buffer*,UINT);
+static MpDrawIndexedInstancedFn g_mpOriginalDrawIndexedInstanced=nullptr;
+static MpDrawInstancedFn g_mpOriginalDrawInstanced=nullptr;
+static MpDrawAutoFn g_mpOriginalDrawAuto=nullptr;
+static MpDrawIndirectFn g_mpOriginalDrawIndexedIndirect=nullptr,g_mpOriginalDrawIndirect=nullptr;
+static int MpInspectAlternateDraw(ID3D11DeviceContext* ctx,void* caller,bool indexed,UINT count,const wchar_t* kind) {
+    if(t_mpLateEvaluating)return -1;
+    const int slot=MpInspectScopeShader(ctx,caller,indexed,count);
+    if(slot>=0){static unsigned n=0;if(++n<=16 || n%120==0)MpResolutionTrace(L"MP_SCOPE_ALT_DRAW frame=%u n=%u method=%ls count=%u",ReadEngineFrame(),n,kind,count);}
+    return slot;
+}
+static void STDMETHODCALLTYPE MpHookDrawIndexedInstanced(ID3D11DeviceContext* ctx,UINT count,UINT instances,UINT start,INT base,UINT firstInstance) {
+    const int slot=MpInspectAlternateDraw(ctx,_ReturnAddress(),true,count,L"DrawIndexedInstanced");
+    if(slot>=0 && instances==1)MpCaptureOverlay(ctx,_ReturnAddress(),count,start,base,slot,true,true,firstInstance);
+    g_mpOriginalDrawIndexedInstanced(ctx,count,instances,start,base,firstInstance);
+}
+static void STDMETHODCALLTYPE MpHookDrawInstanced(ID3D11DeviceContext* ctx,UINT count,UINT instances,UINT start,UINT firstInstance) {
+    const int slot=MpInspectAlternateDraw(ctx,_ReturnAddress(),false,count,L"DrawInstanced");
+    if(slot>=0 && instances==1)MpCaptureOverlay(ctx,_ReturnAddress(),count,start,0,slot,false,true,firstInstance);
+    g_mpOriginalDrawInstanced(ctx,count,instances,start,firstInstance);
+}
+static void STDMETHODCALLTYPE MpHookDrawAuto(ID3D11DeviceContext* ctx) {
+    MpInspectAlternateDraw(ctx,_ReturnAddress(),false,0,L"DrawAuto");g_mpOriginalDrawAuto(ctx);
+}
+static void STDMETHODCALLTYPE MpHookDrawIndexedIndirect(ID3D11DeviceContext* ctx,ID3D11Buffer* args,UINT offset) {
+    MpInspectAlternateDraw(ctx,_ReturnAddress(),true,0,L"DrawIndexedInstancedIndirect");g_mpOriginalDrawIndexedIndirect(ctx,args,offset);
+}
+static void STDMETHODCALLTYPE MpHookDrawIndirect(ID3D11DeviceContext* ctx,ID3D11Buffer* args,UINT offset) {
+    MpInspectAlternateDraw(ctx,_ReturnAddress(),false,0,L"DrawInstancedIndirect");g_mpOriginalDrawIndirect(ctx,args,offset);
+}
+static void MpInstallScopeExtraDraws(void** vt) {
+    if(!MpScopeDispatchInspectEnabled() || !vt)return;
+    const unsigned slots[]={20,21,38,39,40};
+    void* hooks[]={reinterpret_cast<void*>(&MpHookDrawIndexedInstanced),reinterpret_cast<void*>(&MpHookDrawInstanced),reinterpret_cast<void*>(&MpHookDrawAuto),reinterpret_cast<void*>(&MpHookDrawIndexedIndirect),reinterpret_cast<void*>(&MpHookDrawIndirect)};
+    void** originals[]={reinterpret_cast<void**>(&g_mpOriginalDrawIndexedInstanced),reinterpret_cast<void**>(&g_mpOriginalDrawInstanced),reinterpret_cast<void**>(&g_mpOriginalDrawAuto),reinterpret_cast<void**>(&g_mpOriginalDrawIndexedIndirect),reinterpret_cast<void**>(&g_mpOriginalDrawIndirect)};
+    for(unsigned i=0;i<_countof(slots);++i){
+        void* target=vt[slots[i]];
+        MH_STATUS rc=target?MH_CreateHook(target,hooks[i],originals[i]):MH_ERROR_NOT_EXECUTABLE;
+        if(rc==MH_OK){rc=MH_EnableHook(target);if(rc!=MH_OK)MH_RemoveHook(target);}
+        MpResolutionTrace(L"MP_SCOPE_DRAW_HOOK slot=%u installed=%d status=%d",slots[i],rc==MH_OK?1:0,rc);
+    }
+}
 static void InstallUIPassTraceHooks() {
-    if ((!g_uiPassTraceEnabled && !g_srUiNativeRasterEnabled && !g_srPauseUiDrawProbeEnabled &&
+    if ((!g_uiPassTraceEnabled && !g_srUiNativeRasterEnabled && !g_mpScopedBackbufferRaster && !g_srPauseUiDrawProbeEnabled &&
          !g_srMenuActivityDiagEnabled && !g_srPauseSidecarEnabled &&
-         !g_pauseTransitionDiagEnabled && !g_pauseAutoEnabled) || g_uiPassHooksAttempted || !g_ngxContext ||
+         !g_pauseTransitionDiagEnabled && !g_pauseAutoEnabled && !g_mpSceneHandoffEnabled && !MpReplayEnabled() && g_mpScopeExperiment!=8 && !MpLensHistoryEnabled() && !MpLensPixelEnabled()) || g_uiPassHooksAttempted || !g_ngxContext ||
         GetCurrentThreadId()!=g_renderTid) return;
     g_uiPassHooksAttempted=true;
     void** vtable=*reinterpret_cast<void***>(g_ngxContext);
@@ -3147,10 +5574,13 @@ static void InstallUIPassTraceHooks() {
             i==0?L"OMSetRenderTargets":L"RSSetViewports",i==0?33:44,rc==MH_OK?1:0,rc);
     }
     g_uiPassHooksReady=all;
+    MpInstallScopeCopyTrace(vtable);
+    MpInstallSceneHandoff(vtable,g_uiPassHooksReady);
+    MpInstallScopeExtraDraws(vtable);
     // The draw hooks are also the REQUIRED input of the multiplayer pause
     // detector. Turning OFF verbose pause diagnostics must NEVER disable them.
-    if(g_uiPassTraceEnabled || g_srPauseUiDrawProbeEnabled || g_srMenuActivityDiagEnabled || g_srPauseSidecarEnabled ||
-       g_pauseTransitionDiagEnabled || g_pauseAutoEnabled) {
+    if(g_mpScopedBackbufferRaster || g_uiPassTraceEnabled || g_srPauseUiDrawProbeEnabled || g_srMenuActivityDiagEnabled || g_srPauseSidecarEnabled ||
+       g_pauseTransitionDiagEnabled || g_pauseAutoEnabled || g_mpSceneHandoffEnabled || MpReplayEnabled() || g_mpScopeExperiment==8 || MpLensHistoryEnabled() || MpLensPixelEnabled()) {
         void* drawTargets[2]={vtable[12],vtable[13]};
         void* drawDetours[2]={reinterpret_cast<void*>(&HookDrawIndexed),
                               reinterpret_cast<void*>(&HookDraw)};
@@ -3165,6 +5595,7 @@ static void InstallUIPassTraceHooks() {
                 if(rc!=MH_OK) MH_RemoveHook(drawTargets[i]);
             }
             if(rc!=MH_OK) drawReady=false;
+            if(g_mpScopeExperiment==8)MpResolutionTrace(L"MP_SCOPE_EVIDENCE_HOOK slot=%u installed=%d status=%d",i==0?12:13,rc==MH_OK?1:0,rc);
             Log(L"SR_UI_DRAW_TRACE_HOOK method=%ls slot=%u installed=%d status=%d read_only=1",
                 i==0?L"DrawIndexed":L"Draw",i==0?12:13,rc==MH_OK?1:0,rc);
         }
@@ -3268,49 +5699,6 @@ static void LogSROutputSnapshot(const wchar_t* stage, void* renderer) {
     }
 }
 
-// Match the real D3D11 rasterizer viewport to the full-resolution composite.
-// Writing the engine's width/height globals alone (v0.3.7) is insufficient;
-// RSGetViewports continued to report the low-resolution scene viewport.
-// Called only on the verified renderer thread and only while actual scaling is active.
-static bool ApplyNativeCompositeRasterState(const wchar_t* stage) {
-    if (!g_srNativeViewportFix || !g_srScaleReady || !g_srConstructorSawAll ||
-        !g_ngxContext || !g_srDisplayStartupW || !g_srDisplayStartupH ||
-        !g_renderTid || GetCurrentThreadId() != g_renderTid) return false;
-    D3D11_VIEWPORT before[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
-    UINT count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-    g_ngxContext->RSGetViewports(&count, before);
-    const float wasW = count ? before[0].Width : 0.f;
-    const float wasH = count ? before[0].Height : 0.f;
-    const bool wasNative = count == 1 && before[0].TopLeftX == 0.f &&
-        before[0].TopLeftY == 0.f && wasW == float(g_srDisplayStartupW) &&
-        wasH == float(g_srDisplayStartupH);
-    if (!wasNative) {
-        const D3D11_VIEWPORT native = {0.f, 0.f,
-            static_cast<FLOAT>(g_srDisplayStartupW),
-            static_cast<FLOAT>(g_srDisplayStartupH),0.f,1.f};
-        g_ngxContext->RSSetViewports(1,&native);
-    }
-    if (g_srNativeScissorFix) {
-        const D3D11_RECT full = {0, 0,
-            static_cast<LONG>(g_srDisplayStartupW),
-            static_cast<LONG>(g_srDisplayStartupH)};
-        g_ngxContext->RSSetScissorRects(1,&full);
-    }
-    ++g_srViewportFixCalls;
-    if (_wcsicmp(stage,L"AFTER_COMPOSITE") == 0 && !wasNative)
-        ++g_srViewportAfterOriginalMismatches;
-    if (g_srViewportFixCalls <= 12 || g_srViewportFixCalls % 2400 == 0 ||
-        (g_srViewportAfterOriginalMismatches <= 3 &&
-         _wcsicmp(stage,L"AFTER_COMPOSITE") == 0 && !wasNative)) {
-        Log(L"SR_NATIVE_VIEWPORT_FIX stage=%ls before=%.0fx%.0f after=%ux%u changed=%d "
-            L"scissor_native=%d original_reverts=%llu call=%llu",
-            stage,wasW,wasH,g_srDisplayStartupW,g_srDisplayStartupH,
-            wasNative?0:1,g_srNativeScissorFix?1:0,
-            g_srViewportAfterOriginalMismatches,g_srViewportFixCalls);
-    }
-    return true;
-}
-
 static bool InspectTexture(ID3D11Texture2D* texture, const wchar_t* label,
                            D3D11_TEXTURE2D_DESC* out) {
     if (!texture || !out) { Log(L"EVAL_INPUT_MISSING name=%ls ptr=%p", label, texture); return false; }
@@ -3376,7 +5764,7 @@ static void SyncActivationState() {
         g_lastEngineFrame = 0;
         g_previousQpc.QuadPart = 0;
         Log(L"EXTERNAL_ON continuous=1 jitter_mode=%ls history_reset=1",
-            EffectiveJitter() ? L"HALTON8_CONSTANT" : L"ZERO_FALLBACK");
+            EffectiveJitter() ? L"HALTON_MODE_POLICY" : L"ZERO_FALLBACK");
     } else {
         g_resetPending = true;
         Log(L"EXTERNAL_OFF run_frames=%u total=%llu", g_runFrames, g_totalEvaluations);
@@ -3616,26 +6004,64 @@ static float RadicalInverse(unsigned index, unsigned base) {
     return result;
 }
 
+// NVIDIA's recommended starting phase counts at 1920x1080 output:
+// DLAA=8, Quality=18, Balanced=24, Performance=32, Ultra Performance=72.
+// Phase count is selected by the ALLOCATED renderer mode (not requested UI
+// mode) so NGX and projection/SSFX hooks sample the same fixed sequence.
+static unsigned MpEffectiveHaltonPhases() {
+    if (!g_srScaleReady) return g_haltonPhases;
+    constexpr unsigned counts[] = {8u, 18u, 24u, 32u, 72u};
+    const int mode = g_srStartupMode;
+    return (mode >= 0 && mode <= 4) ? counts[mode] : g_haltonPhases;
+}
+
+// Keep jitter amplitude approximately constant in OUTPUT-pixel coordinates.
+// NGX still receives jitter in RENDER-pixel units; no coordinate conversion
+// is performed on the jitter passed to NGX, the projection or SSFX.
+// This is a multiplayer-only empirical stability policy, not a standard NGX
+// recommendation: reduced subpixel coverage may trade detail for stability.
+static float MpJitterAxisScale(unsigned render, unsigned output) {
+    if (!render || !output || render >= output) return 1.0f;
+    return static_cast<float>(render) / static_cast<float>(output);
+}
+
 static void HaltonJitter(unsigned frame, float& x, float& y) {
-    // Frame and strength remain in the cache key: no stale result after
-    // jitter-strength changes, skipped frames or a renderer restart.
+    // The renderer constructor owns these dimensions. Never scale based on
+    // the user REQUESTED mode while the allocated targets remain different.
+    const bool scaled = g_srScaleReady && g_srStartupMode != 0;
+    const unsigned renderW = scaled ? g_srStartupW : 0u;
+    const unsigned renderH = scaled ? g_srStartupH : 0u;
+    const unsigned outputW = scaled ? g_srDisplayStartupW : 0u;
+    const unsigned outputH = scaled ? g_srDisplayStartupH : 0u;
+    // A generation can change during vid_restart even if the frame index
+    // and phase coincide. Dimensions are therefore part of the cache key.
     struct Cache {
         bool valid = false;
         unsigned frame = 0, phases = 0;
+        unsigned renderW = 0, renderH = 0, outputW = 0, outputH = 0;
         int percent = 0;
         float x = 0.f, y = 0.f;
     };
     static thread_local Cache cache{};
-    constexpr unsigned phases = 8u; // fixed validated Halton sequence; saved legacy phases ignored
+    const unsigned phases = MpEffectiveHaltonPhases();
     if (!cache.valid || cache.frame != frame || cache.phases != phases ||
-        cache.percent != g_jitterPercent) {
+        cache.percent != g_jitterPercent ||
+        cache.renderW != renderW || cache.renderH != renderH ||
+        cache.outputW != outputW || cache.outputH != outputH) {
         const unsigned phase = ((frame ? frame : 1u) - 1u) % phases + 1u;
-        const float scale = static_cast<float>(g_jitterPercent) / 100.0f;
-        cache.x = (RadicalInverse(phase, 2u) - 0.5f) * scale;
-        cache.y = (RadicalInverse(phase, 3u) - 0.5f) * scale;
+        const float baseline = static_cast<float>(g_jitterPercent) / 100.0f;
+        // Scale each axis independently; aspect ratios can differ.
+        const float scaleX = baseline * MpJitterAxisScale(renderW, outputW);
+        const float scaleY = baseline * MpJitterAxisScale(renderH, outputH);
+        // NVIDIA's input-space jitter limits remain respected even when the
+        // legacy user slider is set above 100%.
+        cache.x = std::clamp((RadicalInverse(phase, 2u) - 0.5f) * scaleX, -0.5f, 0.5f);
+        cache.y = std::clamp((RadicalInverse(phase, 3u) - 0.5f) * scaleY, -0.5f, 0.5f);
         cache.frame = frame;
         cache.phases = phases;
         cache.percent = g_jitterPercent;
+        cache.renderW = renderW; cache.renderH = renderH;
+        cache.outputW = outputW; cache.outputH = outputH;
         cache.valid = true;
     }
     x = cache.x; y = cache.y;
@@ -3655,7 +6081,7 @@ static void ComputeMpDecompressConstants(unsigned frame, unsigned w, unsigned h,
     };
     static thread_local Cache cache{};
     if (!cache.valid || cache.frame != frame || cache.width != w ||
-        cache.height != h || cache.phases != g_haltonPhases ||
+        cache.height != h || cache.phases != MpEffectiveHaltonPhases() ||
         cache.jitterPercent != g_jitterPercent || cache.fov != fov ||
         cache.aspect != aspect) {
         float x = 0.f, y = 0.f;
@@ -3671,7 +6097,7 @@ static void ComputeMpDecompressConstants(unsigned frame, unsigned w, unsigned h,
         cache.values[3] = scaleY;
         cache.x = x; cache.y = y;
         cache.frame = frame; cache.width = w; cache.height = h;
-        cache.phases = g_haltonPhases; cache.jitterPercent = g_jitterPercent;
+        cache.phases = MpEffectiveHaltonPhases(); cache.jitterPercent = g_jitterPercent;
         cache.fov = fov; cache.aspect = aspect;
         cache.valid = true;
     }
@@ -3898,7 +6324,7 @@ static void __fastcall DecompressHook(void* a, void* metadata) {
     g_lastPatchedFrame = frame;
     if (call <= 8 || (call % 10000) == 0) {
         Log(L"JITTER_CONSTANT frame=%u phase=%u jitter=(%.6f,%.6f) output=(%.8f,%.8f) shader_calls=%lld writes=%lld",
-            frame, (frame - 1) % g_haltonPhases + 1, x, y, out[0], out[1], call, g_decompressWrites);
+            frame, (frame - 1) % MpEffectiveHaltonPhases() + 1, x, y, out[0], out[1], call, g_decompressWrites);
     }
 }
 
@@ -4134,27 +6560,67 @@ static NVSDK_NGX_Result EvaluateSharedNgxFrame(const SharedNgxFrame& frame) {
     return v083Result;
 }
 
-// Runs only on the validated renderer thread, before the original final-composite call.
-// The engine's input RTV is saved by SwapDeviceContextState, not manually overwritten.
+// Drop size/identity-dependent MP views only on the verified render thread.
+template<class T> static void ReleaseResolutionResource(T*& p) { if(p){p->Release();p=nullptr;} }
+static void MpReleaseResolutionOutput() {
+    g_handoffResultReadyThisFrame=false;g_handoffPresentedTexture=nullptr;
+    ReleaseResolutionResource(g_handoffView);
+    g_handoffViewTexture=nullptr;g_handoffViewDescValid=false;
+    ReleaseResolutionResource(g_sharpInputSrv);ReleaseResolutionResource(g_sharpOutputUav);
+    ReleaseResolutionResource(g_sharpTarget);ReleaseResolutionResource(g_sharpParams);
+    ReleaseResolutionResource(g_sharpShader);
+    g_sharpInitAttempted=false;g_sharpReady=false;g_sharpPassLogged=false;
+    ReleaseResolutionResource(g_guardColorSrv);ReleaseResolutionResource(g_guardNgxSrv);
+    ReleaseResolutionResource(g_guardUav);ReleaseResolutionResource(g_guardTarget);
+    ReleaseResolutionResource(g_guardCBuffer);ReleaseResolutionResource(g_guardShader);
+    g_guardInitAttempted=false;g_guardReady=false;
+    ReleaseResolutionResource(g_output);
+    g_firstColor=nullptr;g_firstMotion=nullptr;g_firstDepth=nullptr;
+}
+
+// Runs on the validated renderer thread, at composite entry or at an authenticated
+// final draw. SwapDeviceContextState saves the engine state; no input RTV overwrite.
 static bool g_gammaCompositeEvalScope = false;
-static void TryPresentDLAA(void* renderer, LONG64 call) {
+static void TryPresentDLAA(void* renderer, LONG64 call,bool verifiedFinalDraw) {
     // GAMMA performs its continuous evaluation via its own isolated
     // private-input path and draw-time SRV handoff; MP is unchanged.
     if (g_gammaNativeTrialActive) return;
+    // Unlike the rc8 final-SRV bypass, this removes NGX GPU work entirely
+    // without changing engine allocation, projection jitter, or the original PP.
+    if(g_mpScopeExperiment==2 && g_srScaleReady && g_activeMode!=0 &&
+       g_srStartupMode==g_activeMode) {
+        g_resetPending=true;
+        g_handoffResultReadyThisFrame=false;g_handoffPresentedTexture=nullptr;
+        static unsigned skipped=0;
+        if(++skipped<=8 || skipped%120==0)
+            MpResolutionTrace(L"MP_SCOPE_NO_EVAL frame=%u count=%u scene=%ux%u jitter_policy_unchanged=1",
+                ReadEngineFrame(),skipped,g_srStartupW,g_srStartupH);
+        return;
+    }
     if (InterlockedCompareExchange(&g_srConstructorBusy,0,0) != 0) return;
     if (!renderer || g_state != 1 || !g_evaluationEnabled || g_fatalEvaluationError || call < 2 ||
-        (!EffectiveJitter() && !g_allowZeroJitterFallback))
+        (!EffectiveJitter() && !g_allowZeroJitterFallback && !MpScopeOriginalJitter()))
         return;
     ID3D11Texture2D* color = GetMpTextureFromSlot(renderer, kColorSlot);
     ID3D11Texture2D* motion = GetMpTextureFromSlot(renderer, kMotionSlot);
     ID3D11Texture2D* depth = GetMpTextureFromSlot(renderer, kDepthSlot);
     if (!color || !motion || !depth) return;
+    if(MpSceneHandoffWorld(g_ngxContext) && g_mpSceneDepth.scene &&
+       g_mpSceneDepth.lastSnapshotWorld!=g_srFrameHooks) {
+        g_resetPending=true;
+        static unsigned misses=0;
+        if(++misses<=8 || misses%600==0)
+            MpResolutionTrace(L"MP_SCENE_SNAPSHOT_NO_EVAL frame=%u n=%u missing_current_snapshot=1",ReadEngineFrame(),misses);
+        return;
+    }
 
     ID3D11RenderTargetView* rtv = nullptr;
     g_ngxContext->OMGetRenderTargets(1, &rtv, nullptr);
     ID3D11Resource* bound = nullptr;
     if (rtv) rtv->GetResource(&bound);
-    const bool correctPhase = bound == static_cast<ID3D11Resource*>(color) ||
+    const bool correctPhase = (verifiedFinalDraw && t_mpLateEvaluating &&
+        t_mpInsideEngineComposite && g_activeMode!=0 && color==g_handoffSceneColor) ||
+        bound == static_cast<ID3D11Resource*>(color) ||
         (g_gammaNativeTrialActive && g_gammaCompositeEvalScope &&
          bound != nullptr && bound != static_cast<ID3D11Resource*>(color));
     if (bound) bound->Release();
@@ -4240,11 +6706,34 @@ static void TryPresentDLAA(void* renderer, LONG64 call) {
     // All four SR modes use the SAME proven direct NGX -> final-composite path.
     // SR is never enabled on native-sized input disguised as a low-res image.
     const int modeForBuffers = ModeForCurrentBuffers();
+    const unsigned targetW=g_srDisplayStartupW?g_srDisplayStartupW:c.Width;
+    const unsigned targetH=g_srDisplayStartupH?g_srDisplayStartupH:c.Height;
+    if(!ValidOutputSize(targetW,targetH))return;
+    if(modeForBuffers!=0 && !EnsureOutputPlans(targetW,targetH))return;
+    if(targetW!=g_displayWidth || targetH!=g_displayHeight) {
+        // Authenticate actual constructor dimensions and actual rendered inputs.
+        if(MpHotReadOr<unsigned>(g_moduleBase+kWidthRva)!=targetW ||
+           MpHotReadOr<unsigned>(g_moduleBase+kHeightRva)!=targetH ||
+           (modeForBuffers!=0 && (!g_srConstructorSawAll ||
+            !g_srPlans[modeForBuffers].valid || c.Width!=g_srPlans[modeForBuffers].width ||
+            c.Height!=g_srPlans[modeForBuffers].height)) ||
+           (modeForBuffers==0 && (c.Width!=targetW || c.Height!=targetH))) {
+            if(!g_lastPendingFrame || engineFrame%600==0) {
+                g_lastPendingFrame=engineFrame;
+                MpResolutionTrace(L"MP_OUTPUT_RECREATE_REFUSED mode=%ls actual=%ux%u output=%ux%u sdk=%ux%u",ModeName(modeForBuffers),c.Width,c.Height,targetW,targetH,g_srPlans[modeForBuffers].width,g_srPlans[modeForBuffers].height);
+            }
+            return;
+        }
+        if(!EnsureIsolatedContext() || !RecreateFeature(modeForBuffers,c.Width,c.Height,targetW,targetH))return;
+        MpReleaseResolutionOutput();
+        g_srNativeWidth=targetW;g_srNativeHeight=targetH;
+        MpResolutionTrace(L"MP_OUTPUT_RECREATED output=%ux%u input=%ux%u mode=%ls",targetW,targetH,c.Width,c.Height,ModeName(modeForBuffers));
+    }
     if (modeForBuffers != 0) {
         const SRModePlan& plan = g_srPlans[modeForBuffers];
         const unsigned engineW = MpHotReadOr<unsigned>(g_moduleBase + kWidthRva);
         const unsigned engineH = MpHotReadOr<unsigned>(g_moduleBase + kHeightRva);
-        const bool expected = plan.valid && c.Width == plan.width && c.Height == plan.height;
+        const bool expected = PlanMatchesOutput(targetW,targetH) && plan.valid && c.Width == plan.width && c.Height == plan.height;
         // Native width/height are restored before the final composite, by
         // design. Verify that this frame actually ran with low globals.
         const bool splitRestored = g_srScaleReady && g_srConstructorSawAll &&
@@ -4266,6 +6755,8 @@ static void TryPresentDLAA(void* renderer, LONG64 call) {
                     engineW,engineH,g_displayWidth,g_displayHeight,readyHandoff?1:0);
                 g_lastPendingFrame=engineFrame;
             }
+            if(!expected && (g_lastPendingFrame==engineFrame))
+                MpResolutionTrace(L"SR_INPUT_PLAN_MISMATCH mode=%ls actual=%ux%u sdk=%ux%u output=%ux%u valid=%d",ModeName(modeForBuffers),c.Width,c.Height,plan.width,plan.height,targetW,targetH,plan.valid?1:0);
             if (g_activeMode != 0) {
                 Log(L"SR_ACTIVE_INPUT_MISMATCH fail_closed=1");
                 return; // Never evaluate a feature with stale input sizes.
@@ -4330,7 +6821,14 @@ static void TryPresentDLAA(void* renderer, LONG64 call) {
     if (EffectiveJitter()) HaltonJitter(engineFrame, jitterX, jitterY);
     const SharedNgxFrame ngxFrame{g_ngxContext,color,motion,depth,g_output,
         c.Width,c.Height,reset,jitterX,jitterY,deltaMs};
+    MpLensPixelNgx(g_ngxContext,color,engineFrame,false);
     const NVSDK_NGX_Result result = EvaluateSharedNgxFrame(ngxFrame);
+    if(MpScopeOriginalJitter()) {
+        static unsigned samples=0;
+        if(++samples<=8 || samples%120==0)
+            MpResolutionTrace(L"MP_SCOPE_ORIGINAL_JITTER frame=%u count=%u ngx_jitter=(%.3f,%.3f) eval_ok=%d original_engine_constants=1",
+                engineFrame,samples,jitterX,jitterY,NVSDK_NGX_SUCCEED(result)?1:0);
+    }
     V083Mark(2); // GPU queued NGX execution boundary
     if (NVSDK_NGX_SUCCEED(result)) {
         // Only clear the ISOLATED context state, not the game's original bindings.
@@ -4354,6 +6852,8 @@ static void TryPresentDLAA(void* renderer, LONG64 call) {
                 presented = g_sharpTarget;
             else if (g_runFrames <= 5) Log(L"SHARPEN_UNAVAILABLE_USING_UNMODIFIED_DLAA");
         }
+        MpLensPixelNgx(g_ngxContext,presented,engineFrame,true);
+        MpSaveLensHistory(color,presented,engineFrame);
         V083Mark(3); // ClearState, optional guard and sharpening GPU work
         // In v0.3.8 the NGX output can also be bound directly as the final
         // composite input (a prerequisite for future input/output size split).
@@ -4403,11 +6903,11 @@ static void TryPresentDLAA(void* renderer, LONG64 call) {
         if (g_runFrames <= 5 || g_runFrames % 1200 == 0) {
             Log(L"NGX_PRESENTED frame=%u engine_frame=%u call=%lld feature=%ls jitter_mode=%ls jitter=(%.6f,%.6f) delta_ms=%.3f reset=%d result=0x%08X",
                 g_runFrames, engineFrame, call, ModeName(g_activeMode),
-                EffectiveJitter() ? L"HALTON8_CONSTANT" : L"ZERO_FALLBACK",
+                EffectiveJitter() ? L"HALTON_MODE_POLICY" : L"ZERO_FALLBACK",
                 jitterX, jitterY, deltaMs, reset ? 1 : 0, static_cast<unsigned>(result));
         }
     } else {
-        Log(L"EVAL_FAILED result=0x%08X frame=%u", static_cast<unsigned>(result), g_runFrames);
+        MpResolutionTrace(L"MP_NGX_EVAL_FAILED frame=%u result=0x%08X",engineFrame,static_cast<unsigned>(result));
         AbortTrial(L"ngx_evaluate");
     }
 
@@ -4422,9 +6922,129 @@ static void TryPresentDLAA(void* renderer, LONG64 call) {
     }
     const HRESULT deviceStatus = g_ngxDevice->GetDeviceRemovedReason();
     if (FAILED(deviceStatus)) {
-        Log(L"DEVICE_REMOVAL hr=0x%08X", static_cast<unsigned>(deviceStatus));
+        MpResolutionTrace(L"MP_DEVICE_REMOVED stage=AFTER_NGX frame=%u hr=0x%08X",
+            engineFrame,static_cast<unsigned>(deviceStatus));
+        g_handoffResultReadyThisFrame=false;
+        g_handoffPresentedTexture=nullptr;
         AbortTrial(L"device_removed");
     }
+}
+
+// The game state is restored after each replay, so the engine's own cached
+// shader bindings continue to match the actual immediate-context bindings.
+// Unlike the native engine port, this does not swap CRenderTarget wrappers.
+struct MpReplayTarget {
+    ComPtr<ID3D11Texture2D> texture;
+    ComPtr<ID3D11RenderTargetView> rtv;
+};
+static MpReplayTarget g_mpReplayTargets[2];
+static bool MpEnsureReplayTarget(unsigned i,ID3D11Texture2D* source) {
+    auto& t=g_mpReplayTargets[i];
+    D3D11_TEXTURE2D_DESC d{},old{};source->GetDesc(&d);
+    if(d.Width!=g_displayWidth || d.Height!=g_displayHeight || d.ArraySize!=1 ||
+       d.MipLevels!=1 || d.SampleDesc.Count!=1 || d.Format!=DXGI_FORMAT_R8G8B8A8_UNORM)return false;
+    if(t.texture)t.texture->GetDesc(&old);
+    if(t.texture && t.rtv && old.Width==d.Width && old.Height==d.Height && old.Format==d.Format)return true;
+    t.rtv.Reset();t.texture.Reset();d.Usage=D3D11_USAGE_DEFAULT;
+    d.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;d.CPUAccessFlags=0;d.MiscFlags=0;
+    if(FAILED(g_ngxDevice->CreateTexture2D(&d,nullptr,t.texture.GetAddressOf())))return false;
+    if(FAILED(g_ngxDevice->CreateRenderTargetView(t.texture.Get(),nullptr,t.rtv.GetAddressOf())))return false;
+    return true;
+}
+static bool MpReplayOneOverlay(unsigned i) {
+    auto& p=g_mpReplay[i];
+    if(!p.valid || !p.frame || p.frame!=ReadEngineFrame() || p.generation!=g_srTransitionGeneration || p.world!=g_srFrameHooks)return false;
+    auto* source=g_handoffPresentedTexture;
+    if(!source || !MpEnsureReplayTarget(i,source) || !g_context1 || !g_isolatedState || !g_originalDrawIndexed ||
+       !g_originalPSSetShaderResources || !g_originalOMSetRenderTargets || !g_originalRSSetViewports)return false;
+    if((p.instanced && p.indexed && !g_mpOriginalDrawIndexedInstanced) || (p.instanced && !p.indexed && !g_mpOriginalDrawInstanced) || (!p.instanced && !p.indexed && !g_originalDraw))return false;
+    auto& t=g_mpReplayTargets[i];
+    if(source==t.texture.Get())return false;
+    // Preserve each original SRV's format and mip selection for scene aliases.
+    ComPtr<ID3D11ShaderResourceView> replacement[kMpReplaySrvCount];
+    ID3D11ShaderResourceView* views[kMpReplaySrvCount]{};
+    for(UINT j=0;j<kMpReplaySrvCount;++j){
+        views[j]=p.srv[j].Get();
+        if(!p.sceneAlias[j])continue;
+        D3D11_SHADER_RESOURCE_VIEW_DESC desc{};p.srv[j]->GetDesc(&desc);
+        if(desc.ViewDimension!=D3D11_SRV_DIMENSION_TEXTURE2D ||
+           FAILED(g_ngxDevice->CreateShaderResourceView(source,&desc,replacement[j].GetAddressOf())))return false;
+        views[j]=replacement[j].Get();
+    }
+    ID3DDeviceContextState* previous=nullptr;
+    g_context1->SwapDeviceContextState(g_isolatedState,&previous);
+    if(!previous)return false;
+    auto* ctx=g_ngxContext;
+    ctx->ClearState();
+    // Separate destination avoids SRV/RTV feedback and preserves pixels outside
+    // the original overlay coverage, including alpha-blended geometry.
+    ctx->CopyResource(t.texture.Get(),source);
+    ID3D11RenderTargetView* rt=t.rtv.Get();
+    g_originalOMSetRenderTargets(ctx,1,&rt,nullptr);
+    D3D11_VIEWPORT vp=p.viewport;vp.Width=float(g_displayWidth);vp.Height=float(g_displayHeight);
+    g_originalRSSetViewports(ctx,1,&vp);
+    D3D11_RECT scissors[_countof(p.scissors)]{};
+    const float sx=vp.Width/p.viewport.Width,sy=vp.Height/p.viewport.Height;
+    for(UINT j=0;j<p.scissorCount;++j){
+        scissors[j].left=LONG(std::floor(p.scissors[j].left*sx));
+        scissors[j].top=LONG(std::floor(p.scissors[j].top*sy));
+        scissors[j].right=LONG(std::ceil(p.scissors[j].right*sx));
+        scissors[j].bottom=LONG(std::ceil(p.scissors[j].bottom*sy));
+    }
+    ctx->RSSetScissorRects(p.scissorCount,scissors);ctx->RSSetState(p.rs.Get());
+    ctx->OMSetBlendState(p.blend.Get(),p.blendFactor,p.sampleMask);
+    ctx->OMSetDepthStencilState(p.ds.Get(),p.stencilRef);
+    ctx->IASetInputLayout(p.layout.Get());ctx->IASetPrimitiveTopology(p.topology);
+    ID3D11Buffer* vb[kMpReplayVbCount]{},*vc[kMpReplayCbCount]{},*pc[kMpReplayCbCount]{};
+    for(UINT j=0;j<kMpReplayVbCount;++j)if(p.vbUsed[j])vb[j]=p.vb[j].Get();
+    for(UINT j=0;j<kMpReplayCbCount;++j){if(p.vcbUsed[j])vc[j]=p.vcb[j].Get();if(p.pcbUsed[j])pc[j]=p.pcb[j].Get();}
+    ctx->IASetVertexBuffers(0,kMpReplayVbCount,vb,p.strides,p.offsets);
+    ctx->IASetIndexBuffer(p.indexed?p.ib.Get():nullptr,p.indexed?p.indexFormat:DXGI_FORMAT_UNKNOWN,p.indexed?p.indexOffset:0);
+    ctx->VSSetShader(p.vs.Get(),nullptr,0);
+    t_mpScopeReplayBinding=true;ctx->PSSetShader(p.ps.Get(),nullptr,0);t_mpScopeReplayBinding=false;
+    g_context1->VSSetConstantBuffers1(0,kMpReplayCbCount,vc,p.vcFirst,p.vcNum);
+    g_context1->PSSetConstantBuffers1(0,kMpReplayCbCount,pc,p.pcFirst,p.pcNum);
+    ID3D11SamplerState* samplers[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT]{};
+    for(UINT j=0;j<_countof(samplers);++j)samplers[j]=p.samplers[j].Get();
+    ctx->PSSetSamplers(0,_countof(samplers),samplers);
+    ID3D11ShaderResourceView* vsViews[kMpReplaySrvCount]{};
+    for(UINT j=0;j<kMpReplaySrvCount;++j)vsViews[j]=p.vsSrv[j].Get();
+    for(UINT j=0;j<_countof(samplers);++j)samplers[j]=p.vsSamplers[j].Get();
+    ctx->VSSetShaderResources(0,kMpReplaySrvCount,vsViews);
+    ctx->VSSetSamplers(0,_countof(samplers),samplers);
+    g_originalPSSetShaderResources(ctx,0,kMpReplaySrvCount,views);
+    const unsigned n=++p.replays;
+    if(n<=8 || n%120==0)
+        MpResolutionTrace(L"MP_NATIVE_OVERLAY_BEFORE_DRAW frame=%u rva=%llX count=%u input=%p target=%p native=%ux%u constants=original_snapshot",
+            p.frame,static_cast<unsigned long long>(p.rva),n,source,t.texture.Get(),g_displayWidth,g_displayHeight);
+    if(p.instanced && p.indexed)g_mpOriginalDrawIndexedInstanced(ctx,p.count,1,p.start,p.base,p.firstInstance);
+    else if(p.instanced)g_mpOriginalDrawInstanced(ctx,p.count,1,p.start,p.firstInstance);
+    else if(p.indexed)g_originalDrawIndexed(ctx,p.count,p.start,p.base);
+    else g_originalDraw(ctx,p.count,p.start);
+    ctx->ClearState();
+    g_context1->SwapDeviceContextState(previous,nullptr);previous->Release();
+    const HRESULT status=g_ngxDevice->GetDeviceRemovedReason();
+    if(n<=8 || n%120==0 || FAILED(status))
+        MpResolutionTrace(L"MP_NATIVE_OVERLAY_REPLAY frame=%u rva=%llX count=%u device=0x%08X native=%ux%u restored=1",
+            p.frame,static_cast<unsigned long long>(p.rva),n,static_cast<unsigned>(status),g_displayWidth,g_displayHeight);
+    if(FAILED(status)){g_handoffResultReadyThisFrame=false;g_handoffPresentedTexture=nullptr;AbortTrial(L"native_overlay_device_removed");return false;}
+    g_handoffPresentedTexture=t.texture.Get();g_mpReplayApplied=true;
+    return true;
+}
+static void MpReplayNativeOverlays() {
+    if(!MpReplayEnabled() || g_gammaNativeTrialActive)return;
+    if(g_handoffResultReadyThisFrame && g_activeMode!=0 && g_srScaleReady && !g_fatalEvaluationError &&
+       g_srStartupMode==g_activeMode && GetCurrentThreadId()==g_renderTid) {
+        bool replayed=false;
+        if(g_mpScopeExperiment==5)replayed=MpReplayOneOverlay(0);
+        if(g_handoffResultReadyThisFrame)replayed=MpReplayOneOverlay(1)||replayed;
+        if(!replayed && g_handoffResultReadyThisFrame){
+            static unsigned misses=0;
+            if(++misses<=8 || misses%120==0)
+                MpResolutionTrace(L"MP_NATIVE_OVERLAY_MISS frame=%u count=%u legacy_handoff=1",ReadEngineFrame(),misses);
+        }
+    }
+    for(auto& p:g_mpReplay)p.ClearBindings();
 }
 
 static void RestoreSRNativeGlobalsForComposite() {
@@ -4447,6 +7067,8 @@ static void __fastcall RendererHook(void* renderer) {
     if (InterlockedExchange(&g_srPauseSidecarArmed,0)!=0)
         Log(L"SR_PAUSE_SIDECAR_AUTO_DISARM reason=GAMEPLAY_COMPOSITE_RESUMED");
     RestoreSRNativeGlobalsForComposite();
+    bool deferPostFxEvaluation=false;
+    g_mpReplayApplied=false;
     g_handoffResultReadyThisFrame = false;
     g_handoffCopySkippedThisFrame = false;
     g_handoffPresentedTexture = nullptr;
@@ -4500,7 +7122,7 @@ static void __fastcall RendererHook(void* renderer) {
             return;
         }
 if (g_uiPassTraceEnabled || g_srMenuActivityDiagEnabled || g_srPauseSidecarEnabled ||
-    g_pauseTransitionDiagEnabled) {
+    g_pauseTransitionDiagEnabled || g_scopeProbeEnabled) {
     g_uiPassKnownUi = GetMpTextureFromSlot(renderer,0x498);
     g_uiPassKnownColor = GetMpTextureFromSlot(renderer,kColorSlot);
     g_uiPassKnownGeneric = GetMpTextureFromSlot(renderer,0x428);
@@ -4509,6 +7131,12 @@ if (g_uiPassTraceEnabled || g_srMenuActivityDiagEnabled || g_srPauseSidecarEnabl
     g_uiPassKnownViewport = GetMpTextureFromSlot(renderer,0x480);
     g_uiPassKnownScope = GetMpTextureFromSlot(renderer,0x488);
 }
+        if(g_mpScopeCopyTrace && g_releaseDiagnosticsEnabled &&
+           InterlockedCompareExchange(&g_srConstructorBusy,0,0)==0) {
+            g_mpScopeCopyTargets[0]=GetMpTextureFromSlot(renderer,0x488);
+            g_mpScopeCopyTargets[1]=GetMpTextureFromSlot(renderer,0x480);
+            g_mpScopeCopyGeneration=g_srTransitionGeneration;
+        }
         if (g_state == 0) TryHandshake(renderer);
         if (g_state == 1 && g_ngxDevice && g_srReconfigureAtConstructor &&
             InterlockedCompareExchange(&g_srConstructorBusy,0,0)==0) {
@@ -4539,6 +7167,9 @@ if (g_uiPassTraceEnabled || g_srMenuActivityDiagEnabled || g_srPauseSidecarEnabl
                     Log(L"SR_VIDEO_RESET_NGX_RESUMED same_device=1 ctor=%lld allocation_mode=%ls",
                         g_srConstructorCount,ModeName(g_srStartupMode));
                 }
+                if(owner==g_ngxDevice && ValidOutputSize(g_srDisplayStartupW,g_srDisplayStartupH) &&
+                   !PlanMatchesOutput(g_srDisplayStartupW,g_srDisplayStartupH))
+                    EnsureOutputPlans(g_srDisplayStartupW,g_srDisplayStartupH);
                 if (owner) owner->Release();
             }
         }
@@ -4546,6 +7177,7 @@ if (g_uiPassTraceEnabled || g_srMenuActivityDiagEnabled || g_srPauseSidecarEnabl
             g_psSetHookAttempted = true;
             InstallCompositeSRVHook();
         }
+        if(MpScopeInspectEnabled())MpInstallScopeShaderDevice(g_ngxDevice);
         InstallUIPassTraceHooks();
         SyncActivationState();
         // The no-level path was already NGX-free in v039. Extend that proven
@@ -4569,7 +7201,18 @@ if (g_uiPassTraceEnabled || g_srMenuActivityDiagEnabled || g_srPauseSidecarEnabl
         }
         if (v088Sample) QueryPerformanceCounter(&v088BeforeNgx);
         if (g_state == 1 && g_evaluationEnabled && !bypassNGX) {
-            TryPresentDLAA(renderer, n);
+            // Prove the original final route once before arming late evaluation.
+            // DLAA, menu bypass, uninitialized hooks and unknown paths stay legacy.
+            deferPostFxEvaluation=g_mpLatePostFxEvaluate && !g_mpLatePostFxFailed &&
+                g_srScaleReady && g_srConstructorSawAll && g_srStartupMode!=0 && g_activeMode!=0 &&
+                InterlockedCompareExchange(&g_srFrameInside,0,0)!=0 &&
+                InterlockedCompareExchange(&g_srFrameRestoredBeforeComposite,0,0)!=0 &&
+                g_activeMode==g_srStartupMode && g_psSetHookInstalled &&
+                MpEffectiveHandoffMode()==2 && g_uiPassDrawHooksReady &&
+                g_handoffLastGoodFrames>=3 && !t_mpInsideEngineComposite &&
+                GetMpTextureFromSlot(renderer,kColorSlot)!=nullptr;
+            if(!deferPostFxEvaluation) TryPresentDLAA(renderer,n,false);
+            if(!deferPostFxEvaluation) MpReplayNativeOverlays();
         } else if (g_state == 1 && bypassNGX) {
             ++g_srMenuHandoffBypassFrames;
             if(g_srMenuHandoffBypassFrames <= 6 || g_srMenuHandoffBypassFrames % 600 == 0)
@@ -4611,18 +7254,15 @@ if (g_uiPassTraceEnabled || g_srMenuActivityDiagEnabled || g_srPauseSidecarEnabl
         LogSROutputSnapshot(L"PRE_COMPOSITE", renderer);
         g_srPreCaptured = true;
     }
-    // NGX evaluation swapped an isolated D3D11 context state and then
-    // restored the game's original *low-resolution* viewport. Restore the
-    // rasterizer's true native output area before the composite draw itself.
-    // This also resets a stale 640x360 scissor rectangle, if present.
-    ApplyNativeCompositeRasterState(L"BEFORE_COMPOSITE");
+    // Do not force a viewport for the entire engine composite. The verified
+    // swap-chain draw will adjust (and then restore) raster state itself.
     // Only the original final composite is in scope. The PS hook leaves
     // all unrelated game and NVIDIA draw calls untouched.
     const bool handoffScope =
         InterlockedCompareExchange(&g_srMenuHandoffBypassArmed,0,0)==0 &&
-        g_handoffResultReadyThisFrame &&
+        (deferPostFxEvaluation || (g_handoffResultReadyThisFrame && g_handoffPresentedTexture)) &&
         g_psSetHookInstalled && MpEffectiveHandoffMode() != 0 &&
-        g_handoffPresentedTexture && GetCurrentThreadId() == g_renderTid;
+        GetCurrentThreadId() == g_renderTid;
     if (handoffScope) {
         g_handoffSceneColor = GetMpTextureFromSlot(renderer, kColorSlot);
         g_handoffBindingsThisFrame = 0;
@@ -4636,7 +7276,50 @@ if (g_uiPassTraceEnabled || g_srMenuActivityDiagEnabled || g_srPauseSidecarEnabl
     }
     LARGE_INTEGER v088BeforeComposite{},v088AfterComposite{};
     if (v088Sample) QueryPerformanceCounter(&v088BeforeComposite);
+    const bool previousMpComposite=t_mpInsideEngineComposite;
+    t_mpInsideEngineComposite=true;
+    void* previousLateRenderer=t_mpLateRenderer;
+    const LONG64 previousLateCall=t_mpLateCall;
+    if(handoffScope && deferPostFxEvaluation) {
+        t_mpLateRenderer=renderer;
+        t_mpLateCall=n;
+        if(g_mpPostFxOrderTrace && (g_mpLateAttempts<8 || g_mpLateAttempts%600==0))
+            MpResolutionTrace(L"MP_POSTFX_ORDER frame=%u stage=COMPOSITE_ENTRY "
+                L"deferred=1 globals=%ux%u scene=%ux%u",
+                ReadEngineFrame(),MpHotReadOr<unsigned>(g_moduleBase+kWidthRva),
+                MpHotReadOr<unsigned>(g_moduleBase+kHeightRva),g_srStartupW,g_srStartupH);
+    }
+    const bool traceThisComposite=g_releaseDiagnosticsEnabled && g_mpPostFxOrderTrace &&
+        t_mpPostFxTraceWorld>=0 && t_mpPostFxTraceWorld==g_srFrameHooks &&
+        GetCurrentThreadId()==g_renderTid;
+    if(traceThisComposite)
+        MpResolutionTrace(L"MP_COMPOSITE_BEGIN frame=%u scene_color=%p ready=%d mode=%ls",
+            ReadEngineFrame(),g_handoffSceneColor,g_handoffResultReadyThisFrame?1:0,ModeName(g_activeMode));
     if (g_original) g_original(renderer);
+    if(traceThisComposite)
+        MpResolutionTrace(L"MP_COMPOSITE_END frame=%u binds=%u scene_draws=%u composite_draws=%u",
+            ReadEngineFrame(),handoffScope?g_handoffBindingsThisFrame:0u,t_mpPostFxTraceSeq,t_mpPostFxTraceCompositeSeq);
+    if(g_releaseDiagnosticsEnabled && GetCurrentThreadId()==g_renderTid && g_ngxDevice && !g_fatalEvaluationError) {
+        const HRESULT status=g_ngxDevice->GetDeviceRemovedReason();
+        if(FAILED(status)) {
+            MpResolutionTrace(L"MP_DEVICE_REMOVED stage=AFTER_COMPOSITE frame=%u hr=0x%08X",
+                ReadEngineFrame(),static_cast<unsigned>(status));
+            g_handoffResultReadyThisFrame=false;
+            AbortTrial(L"device_removed");
+        }
+    }
+    if(handoffScope && deferPostFxEvaluation && !g_handoffBindingsThisFrame) {
+        // Never use stale NGX output, re-evaluate the same frame, or copy native
+        // pixels into the low RT. Return to proven early eval for next frame.
+        g_mpLatePostFxFailed=true;
+        g_resetPending=true;
+        MpResolutionTrace(L"MP_POSTFX_LATE_FALLBACK frame=%u reason=%ls "
+            L"next_frame=LEGACY_EVAL original_draw_preserved=1",
+            ReadEngineFrame(),t_mpLateRenderer?L"NO_VERIFIED_CONSUMER":L"EVAL_OR_BIND_MISS");
+    }
+    t_mpLateRenderer=previousLateRenderer;
+    t_mpLateCall=previousLateCall;
+    t_mpInsideEngineComposite=previousMpComposite;
     if (g_v088DiagnosticsEnabled && (prior==0 || prior==current))
         InterlockedExchange64(&g_v088EvaluationCount,static_cast<LONG64>(g_totalEvaluations));
     if (v088Sample) {
@@ -4687,11 +7370,8 @@ if (g_uiPassTraceEnabled || g_srMenuActivityDiagEnabled || g_srPauseSidecarEnabl
         g_handoffSceneColor = nullptr;
         g_handoffPresentedTexture = nullptr;
     }
-    // If the game's composite itself reinstated a low-resolution rasterizer
-    // state, keep the HUD and subsequent native-resolution draws full size.
-    // Record any such change: correcting *after* a draw cannot repair the
-    // pixels already drawn, so a nonzero mismatch counter is actionable.
-    ApplyNativeCompositeRasterState(L"AFTER_COMPOSITE");
+    // No blanket AFTER_COMPOSITE raster write: it could stretch subsequent UI
+    // and offscreen passes. Output corrections are tightly draw-scoped.
     // Close the observational query AFTER the real engine composite. Query
     // results are read only on LATER frames with DONOTFLUSH and no polling loop.
     if (!g_v083Current || !g_v083Current->worldOnly) {
@@ -4920,9 +7600,9 @@ static void __fastcall NamedTargetAllocationAudit(void* slot, const char* name,
     if (insideCtor && g_srScaleReady && name &&
         width >= 15 && height >= 15 &&
         width <= g_srDisplayStartupW && height <= g_srDisplayStartupH) {
-        // Keep independently-sized surfaces and native output/UI targets.
-        // The entire scene/SSS chain is otherwise scaled together, including
-        // half/quarter intermediates, to avoid mismatched MRT/depth geometry.
+        // Keep the engine's scope render target native-sized. The rc7
+        // experiment proved that shrinking $user$scopeRT does not restore
+        // third-party post-processing or thermal/fake-scope compositions.
         const bool nativeGeneric01 = g_srNativeGeneric01OptIn &&
             ((g_srNativeGeneric0 && !_stricmp(name,"$user$generic0")) ||
              (g_srNativeGeneric1 && !_stricmp(name,"$user$generic1")));
@@ -4954,8 +7634,23 @@ static void __fastcall NamedTargetAllocationAudit(void* slot, const char* name,
                 static_cast<unsigned long long>(offset),name,width,height,newW,newH);
         }
     }
-    if (g_originalNamedTargetAllocation)
+    if (g_originalNamedTargetAllocation) {
         g_originalNamedTargetAllocation(slot, name, newW, newH, format, config, flag);
+        if(MpScopeInspectEnabled() && insideCtor && !InterlockedCompareExchange(&g_mpShaderHookReady,0,0)){
+            auto* texture=GetMpTextureFromSlot(reinterpret_cast<void*>(ctorBase),address-ctorBase);
+            if(texture){ComPtr<ID3D11Device> d;texture->GetDevice(d.GetAddressOf());MpInstallScopeShaderDevice(d.Get());}
+        }
+        // Match actual texture identities to constructor names. Only the existing
+        // authenticated constructor range and static .rdata strings are used.
+        const uintptr_t p=reinterpret_cast<uintptr_t>(name);
+        if(g_mpScopeAllocationMap && g_releaseDiagnosticsEnabled && insideCtor &&
+           p>=g_moduleBase+0x119F000 && p<g_moduleBase+0x16B78F0) {
+            auto* texture=GetMpTextureFromSlot(reinterpret_cast<void*>(ctorBase),address-ctorBase);
+            MpResolutionTrace(L"MP_SCOPE_RT_MAP generation=%lld slot=0x%llX name=%hs tex=%p requested=%ux%u allocated=%ux%u format=%u",
+                g_srTransitionGeneration,static_cast<unsigned long long>(address-ctorBase),name,texture,
+                width,height,newW,newH,format);
+        }
+    }
 }
 
 // Multiplayer native-first main-menu bootstrap. An early renderer constructor
@@ -5051,6 +7746,97 @@ static void LogRendererConstructorStack(LONG64 n) {
     }
 }
 
+static bool MpPauseEarlyContract() {
+    return g_pauseAutoEnabled && g_mpPauseCompositeCallerRva &&
+        g_srReconfigureAtConstructor && g_srScaleOptIn &&
+        g_srFullFrameHookInstalled && g_srAllocationHookInstalled &&
+        g_autoEnable && g_handoffMode==2 && g_mpPauseEarlyPath[0] &&
+        g_mpPauseStatusPath[0];
+}
+static bool MpPauseLaunchToken(char (&token)[64]) {
+    const DWORD n=GetEnvironmentVariableA("ANOMALY_NGX_BOOTSTRAP_V078_TOKEN",token,64);
+    if(!n || n>=64)return false;
+    for(DWORD i=0;i<n;++i)
+        if(!((token[i]>='0'&&token[i]<='9') || token[i]=='_'))return false;
+    return true;
+}
+static void MpPausePublishAllocation() {
+    if(!MpPauseEarlyContract())return;
+    char token[64]{};
+    if(!MpPauseLaunchToken(token))return;
+    if(g_srStartupMode<0 || g_srStartupMode>4 ||
+       (g_srStartupMode!=0 && !g_srConstructorSawAll)) {
+        DeleteFileW(g_mpPauseStatusPath);return;
+    }
+    static const char* modes[]={"DLAA","QUALITY","BALANCED","PERFORMANCE","ULTRA_PERFORMANCE"};
+    HANDLE f=CreateFileW(g_mpPauseStatusPath,GENERIC_WRITE,FILE_SHARE_READ,
+        nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(f==INVALID_HANDLE_VALUE)return;
+    char data[160]{};
+    const int n=sprintf_s(data,"allocated %s %s %lld\n",modes[g_srStartupMode],token,
+        InterlockedCompareExchange64(&g_srTransitionGeneration,0,0));
+    DWORD written=0;
+    const BOOL ok=n>0 && WriteFile(f,data,DWORD(n),&written,nullptr);
+    CloseHandle(f);
+    if(!ok || written!=DWORD(n))DeleteFileW(g_mpPauseStatusPath);
+}
+// rc28: same native-from-frame-entry principle as GAMMA. Read the
+// launch/generation-bound menu intent synchronously: a worker poll could
+// miss the first frame. The preview never arms an allocation or restarts.
+static bool MpPauseNativePreviewFrame() {
+    if(!MpPauseEarlyContract() || !g_srNativeMenuOptIn ||
+       !g_srScaleReady || !g_srConstructorSawAll || g_srStartupMode==0 ||
+       InterlockedCompareExchange(&g_srConstructorBusy,0,0) ||
+       InterlockedCompareExchange(&g_srFrameInside,0,0) ||
+       InterlockedCompareExchange(&g_srMenuFrameInside,0,0) ||
+       MpHotReadOr<unsigned>(g_moduleBase+kWidthRva)!=g_srDisplayStartupW ||
+       MpHotReadOr<unsigned>(g_moduleBase+kHeightRva)!=g_srDisplayStartupH ||
+       !MpHotReadOr<std::uintptr_t>(g_moduleBase+kActiveLevelRva) ||
+       !MpHotReadOr<std::uintptr_t>(g_moduleBase+kHudRenderRva))return false;
+    HANDLE f=CreateFileW(g_mpPauseEarlyPath,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
+        nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(f==INVALID_HANDLE_VALUE)return false;
+    char data[160]{},verb[24]{},presented[64]{},expected[64]{};
+    DWORD n=0;long long generation=-1;
+    const BOOL ok=ReadFile(f,data,sizeof(data)-1,&n,nullptr);CloseHandle(f);
+    return ok && n && n<sizeof(data)-1 && data[n-1]=='\n' && MpPauseLaunchToken(expected) &&
+        sscanf_s(data,"%23s %63s %lld",verb,(unsigned)_countof(verb),
+            presented,(unsigned)_countof(presented),&generation)==3 &&
+        (strcmp(verb,"preview")==0 || strcmp(verb,"native")==0) &&
+        strcmp(presented,expected)==0 &&
+        generation==InterlockedCompareExchange64(&g_srTransitionGeneration,0,0);
+}
+static void MpPauseConsumeEarlyAtConstructor(unsigned displayW,unsigned displayH) {
+    if(!MpPauseEarlyContract())return;
+    HANDLE f=CreateFileW(g_mpPauseEarlyPath,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
+        nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(f==INVALID_HANDLE_VALUE)return;
+    char data[160]{};DWORD n=0;
+    const BOOL ok=ReadFile(f,data,sizeof(data)-1,&n,nullptr);CloseHandle(f);
+    // Generation validation also prevents replay if deletion is denied.
+    DeleteFileW(g_mpPauseEarlyPath);
+    char verb[24]{},presented[64]{},expected[64]{};long long generation=-1;
+    if(!ok || !n || !MpPauseLaunchToken(expected) ||
+       sscanf_s(data,"%23s %63s %lld",verb,(unsigned)_countof(verb),
+          presented,(unsigned)_countof(presented),&generation)!=3 ||
+       strcmp(verb,"native")!=0 || strcmp(presented,expected)!=0 ||
+       generation!=InterlockedCompareExchange64(&g_srTransitionGeneration,0,0) ||
+       !g_srScaleReady || !g_srConstructorSawAll || g_srStartupMode==0 ||
+       !ValidOutputSize(displayW,displayH) ||
+       !MpHotReadOr<std::uintptr_t>(g_moduleBase+kActiveLevelRva) ||
+       !MpHotReadOr<std::uintptr_t>(g_moduleBase+kHudRenderRva)) {
+        MpResolutionTrace(L"MP_PAUSE_EARLY_REJECT generation=%lld allocated=%ls",generation,ModeName(g_srStartupMode));
+        return;
+    }
+    // Lua is already in its engine-owned restart, so no async ack/restart.
+    // A previous queued legacy request must not override the new menu state.
+    g_pauseAutoPending[0]=0;
+    DeleteFileW(g_pauseAutoMarker);
+    g_pauseAutoActive=true;
+    g_requestedMode=0;
+    MpResolutionTrace(L"MP_PAUSE_EARLY_ARM generation=%lld before_allocation=1",generation);
+}
+
 static void* __fastcall RendererConstructorAudit(void* renderer) {
     if (InterlockedExchange(&g_srPauseSidecarArmed,0)!=0)
         Log(L"SR_PAUSE_SIDECAR_AUTO_DISARM reason=RENDERER_RECONSTRUCTION");
@@ -5071,6 +7857,7 @@ static void* __fastcall RendererConstructorAudit(void* renderer) {
     InterlockedExchange(&g_srConstructorBusy,1);
     const unsigned displayW = MpHotReadOr<unsigned>(g_moduleBase + kWidthRva);
     const unsigned displayH = MpHotReadOr<unsigned>(g_moduleBase + kHeightRva);
+    MpPauseConsumeEarlyAtConstructor(displayW,displayH);
     if (g_srReconfigureAtConstructor) {
         // This is the only point where we change allocation dimensions. The
         // engine owns the renderer lifecycle, unlike the failed v040 bank.
@@ -5099,21 +7886,18 @@ static void* __fastcall RendererConstructorAudit(void* renderer) {
             noPlayableLevel && g_requestedMode>=1 && g_requestedMode<=4 &&
             g_srScaleOptIn && g_srFullFrameHookInstalled &&
             g_srAllocationHookInstalled && g_autoEnable && g_handoffMode==2 &&
-            displayW==1920 && displayH==1080 && MpWriteMenuBootstrapRequest();
+            ValidOutputSize(displayW,displayH) && MpWriteMenuBootstrapRequest();
         if(mpMenuBootstrap) InterlockedIncrement64(&g_mpBootstrapNativeCtors);
         const int oldAllocated = g_srStartupMode;
         const bool admissible = g_srScaleOptIn && g_srFullFrameHookInstalled &&
             g_srAllocationHookInstalled && g_autoEnable && g_handoffMode == 2 &&
-            displayW == 1920 && displayH == 1080;
-        const int newAllocated = (admissible && !mpMenuBootstrap && g_requestedMode>=1 && g_requestedMode<=4)
+            ValidOutputSize(displayW,displayH);
+        const int desiredAllocated = (admissible && !mpMenuBootstrap && g_requestedMode>=1 && g_requestedMode<=4)
             ? g_requestedMode : 0;
         if(mpMenuBootstrap) Log(L"SR_MP_MENU_CTOR_NATIVE call=%lld preferred=%ls allocation=DLAA level=0 pending_gameplay_restart=1",
             n,ModeName(g_requestedMode));
-        static constexpr unsigned widths[] = {1920,1280,1114,960,640};
-        static constexpr unsigned heights[] = {1080,720,626,540,360};
+        const int newAllocated=SelectSceneDimensions(desiredAllocated,displayW,displayH,g_srStartupW,g_srStartupH);
         g_srStartupMode=newAllocated;
-        g_srStartupW=widths[newAllocated];
-        g_srStartupH=heights[newAllocated];
         g_srDisplayStartupW=displayW;
         g_srDisplayStartupH=displayH;
         g_srScaleReady=newAllocated!=0;
@@ -5126,7 +7910,10 @@ static void* __fastcall RendererConstructorAudit(void* renderer) {
         g_handoffLastGoodFrames=0;
         g_handoffForceCopyNextFrame=true;
         const LONG64 generation=InterlockedIncrement64(&g_srTransitionGeneration);
-        Log(L"SR_CTOR_MODE_ADOPT call=%lld generation=%lld requested=%ls previous=%ls allocation=%ls internal=%ux%u native=%ux%u scaling_enabled=%d permitted=%d",
+        MpResolutionTrace(L"CTOR_MODE generation=%lld requested=%ls allocated=%ls scene=%ux%u native=%ux%u admitted=%d",
+        generation,ModeName(g_requestedMode),ModeName(newAllocated),
+        g_srStartupW,g_srStartupH,displayW,displayH,admissible?1:0);
+    Log(L"SR_CTOR_MODE_ADOPT call=%lld generation=%lld requested=%ls previous=%ls allocation=%ls internal=%ux%u native=%ux%u scaling_enabled=%d permitted=%d",
             n,generation,ModeName(g_requestedMode),ModeName(oldAllocated),ModeName(newAllocated),
             g_srStartupW,g_srStartupH,displayW,displayH,g_srScaleOptIn?1:0,admissible?1:0);
         if (g_requestedMode!=newAllocated) {
@@ -5137,16 +7924,12 @@ static void* __fastcall RendererConstructorAudit(void* renderer) {
         }
     } else if (g_srScaleOptIn && !g_srScaleReady && n == 1 && g_srFullFrameHookInstalled &&
         g_srAllocationHookInstalled && g_requestedMode >= 1 && g_requestedMode <= 4 &&
-        g_autoEnable && displayW == 1920 && displayH == 1080 && g_handoffMode == 2) {
-        static constexpr unsigned widths[]  = {1920,1280,1114,960,640};
-        static constexpr unsigned heights[] = {1080,720,626,540,360};
-        g_srStartupMode = g_requestedMode;
-        g_srStartupW = widths[g_srStartupMode];
-        g_srStartupH = heights[g_srStartupMode];
+        g_autoEnable && ValidOutputSize(displayW,displayH) && g_handoffMode == 2) {
+        g_srStartupMode=SelectSceneDimensions(g_requestedMode,displayW,displayH,g_srStartupW,g_srStartupH);
         g_srDisplayStartupW = displayW;
         g_srDisplayStartupH = displayH;
         g_srCriticalMask=0;
-        g_srScaleReady=true;
+        g_srScaleReady=g_srStartupMode!=0;
         Log(L"SR_STARTUP_RESIZE_ENABLED mode=%ls scene=%ux%u display=%ux%u",
             ModeName(g_srStartupMode),g_srStartupW,g_srStartupH,displayW,displayH);
     } else if (g_srScaleOptIn && !g_srScaleReady && n == 1) {
@@ -5163,6 +7946,7 @@ static void* __fastcall RendererConstructorAudit(void* renderer) {
     if (g_srReconfigureAtConstructor) Log(L"SR_MODE_REBUILD_FINISHED generation=%lld allocated=%ls critical_complete=%d requested=%ls next=VALIDATE_INPUT_TEXTURES",
         g_srTransitionGeneration,ModeName(g_srStartupMode),g_srConstructorSawAll?1:0,ModeName(g_requestedMode));
     g_srLatestCompletedRenderer=reinterpret_cast<uintptr_t>(renderer);
+    MpPausePublishAllocation();
     g_srConstructingRenderer=oldRenderer;
     g_srConstructorThread=oldThread;
     InterlockedExchange(&g_srConstructorBusy,0);
@@ -5210,6 +7994,22 @@ static void __fastcall FullFrameResolutionHook(void* scene) {
     if (remaining > 0 && InterlockedDecrement(&g_srResetWindow)==0)
         Log(L"SR_RESET_WINDOW_COMPLETE manager_calls=%lld ctor_calls=%lld active_mode=%ls",
             g_srManagerCallsAfterReset,g_srConstructorCount,ModeName(g_srStartupMode));
+    // Menu-init has already published the intent, even if the first Update
+    // and engine reset have not occurred. Do not reduce UI globals or let
+    // NGX/scene handoff consume this transitional menu frame. No allocations
+    // or live texture mutations here; Lua still owns the existing reset.
+    if(MpPauseNativePreviewFrame()) {
+        static LONG64 lastGeneration=-1;
+        static unsigned frames=0;
+        const LONG64 generation=InterlockedCompareExchange64(&g_srTransitionGeneration,0,0);
+        if(lastGeneration!=generation){lastGeneration=generation;frames=0;}
+        if(++frames<=8)MpResolutionTrace(L"MP_PAUSE_NATIVE_PREVIEW frame=%u gen=%lld native=%ux%u allocated=%ls n=%u",
+            ReadEngineFrame(),generation,g_srDisplayStartupW,g_srDisplayStartupH,ModeName(g_srStartupMode),frames);
+        InterlockedExchange(&g_srMenuFrameInside,1);
+        g_originalFullFrame(scene);
+        InterlockedExchange(&g_srMenuFrameInside,0);
+        return;
+    }
     // FUN_1402C2730 checks these two pointers before taking its native 2D
     // / menu branch (calls FUN_14027FDE0 and exits early). Checking them at
     // frame entry keeps the original's native width/height contract intact.
@@ -5233,8 +8033,12 @@ static void __fastcall FullFrameResolutionHook(void* scene) {
             // At frame entry the globals must be native; ensure the prior
             // frame cannot have leaked the internal dimensions. No engine
             // render targets are recreated or rewritten in this branch.
-            *reinterpret_cast<volatile unsigned*>(g_moduleBase+kWidthRva) = g_srDisplayStartupW;
-            *reinterpret_cast<volatile unsigned*>(g_moduleBase+kHeightRva) = g_srDisplayStartupH;
+            // Do not overwrite a newly selected resolution awaiting its constructor.
+            if(MpHotReadOr<unsigned>(g_moduleBase+kWidthRva)==g_srStartupW &&
+               MpHotReadOr<unsigned>(g_moduleBase+kHeightRva)==g_srStartupH) {
+                *reinterpret_cast<volatile unsigned*>(g_moduleBase+kWidthRva) = g_srDisplayStartupW;
+                *reinterpret_cast<volatile unsigned*>(g_moduleBase+kHeightRva) = g_srDisplayStartupH;
+            }
             InterlockedExchange(&g_srMenuFrameInside, 1);
             ++g_srMenuFrames;
             if (g_srMenuFrames <= 5 || g_srMenuFrames % 1200 == 0)
@@ -5262,6 +8066,7 @@ static void __fastcall FullFrameResolutionHook(void* scene) {
         g_originalFullFrame(scene);
         return;
     }
+    const LONG64 frameGeneration=InterlockedCompareExchange64(&g_srTransitionGeneration,0,0);
     InterlockedExchange(&g_srFrameRestoredBeforeComposite,0);
     *reinterpret_cast<volatile unsigned*>(g_moduleBase+kWidthRva) = g_srStartupW;
     *reinterpret_cast<volatile unsigned*>(g_moduleBase+kHeightRva) = g_srStartupH;
@@ -5273,8 +8078,10 @@ static void __fastcall FullFrameResolutionHook(void* scene) {
     g_originalFullFrame(scene);
     // The composite should already have restored them, but never leak the
     // internal resolution into the UI/game logic if that call was skipped.
-    *reinterpret_cast<volatile unsigned*>(g_moduleBase+kWidthRva) = nativeW;
-    *reinterpret_cast<volatile unsigned*>(g_moduleBase+kHeightRva) = nativeH;
+    if(frameGeneration==InterlockedCompareExchange64(&g_srTransitionGeneration,0,0)) {
+        *reinterpret_cast<volatile unsigned*>(g_moduleBase+kWidthRva) = nativeW;
+        *reinterpret_cast<volatile unsigned*>(g_moduleBase+kHeightRva) = nativeH;
+    }
     InterlockedExchange(&g_srGlobalsReduced,0);
     InterlockedExchange(&g_srFrameInside,0);
 }
@@ -5374,7 +8181,26 @@ static void InstallFullFrameHook(std::uintptr_t base) {
                                 reinterpret_cast<void**>(&g_originalFullFrame));
     if (rc==MH_OK) {
         rc=MH_EnableHook(target);
-        if (rc==MH_OK) g_srFullFrameHookInstalled=true;
+        if (rc==MH_OK) {
+            g_srFullFrameHookInstalled=true;
+            // Both validated MP builds place the 6-index 2D composite exactly
+            // 0x20 bytes before the following FullFrame entry. Verify the
+            // indirect vtable call at -0x23 before recording this address.
+            static constexpr BYTE drawIndexedCall[]={0xFF,0x50,0x60};
+            BYTE observedCall[sizeof(drawIndexedCall)]{};
+            if (kFullFrameRva>=0x23 &&
+                SafeRead(base+kFullFrameRva-0x23,observedCall,sizeof(observedCall)) &&
+                std::memcmp(observedCall,drawIndexedCall,sizeof(drawIndexedCall))==0)
+                g_mpPauseCompositeCallerRva=kFullFrameRva-0x20;
+            MpResolutionTrace(L"PAUSE_COMPOSITE_ANCHOR verified=%d fullframe=0x%llX caller=0x%llX",
+                g_mpPauseCompositeCallerRva?1:0,
+                static_cast<unsigned long long>(kFullFrameRva),
+                static_cast<unsigned long long>(g_mpPauseCompositeCallerRva));
+            Log(L"SR_MP_PAUSE_COMPOSITE_ANCHOR verified=%d return_rva=0x%llX "
+                L"rule=fullframe_minus_0x20 vtable_drawindexed=1",
+                g_mpPauseCompositeCallerRva?1:0,
+                static_cast<unsigned long long>(g_mpPauseCompositeCallerRva));
+        }
         else MH_RemoveHook(target);
     }
     Log(L"SR_FRAME_HOOK installed=%d status=%d rva=0x%X",
@@ -5896,7 +8722,7 @@ static bool g_gammaBootstrapNativeFirst = false;
 static bool g_gammaBootstrapPending = false;
 static LONG64 g_gammaBootstrapNativeAttempts = 0;
 static LONG64 g_gammaBootstrapQualityActivations = 0;
-static bool GammaWriteBootstrapRequest() {
+static bool GammaWriteBootstrapRequest(const char* state="pending") {
     wchar_t appData[MAX_PATH]{};
     const DWORD count=GetEnvironmentVariableW(L"LOCALAPPDATA",appData,MAX_PATH);
     if(count==0 || count>MAX_PATH-80) {
@@ -5932,7 +8758,7 @@ static bool GammaWriteBootstrapRequest() {
         }
     }
     char payload[96]{};
-    const int length=sprintf_s(payload,"pending %s\n",token);
+    const int length=sprintf_s(payload,"%s %s\n",state,token);
     DWORD written=0;
     const BOOL ok=length>0 && WriteFile(file,payload,static_cast<DWORD>(length),&written,nullptr);
     CloseHandle(file);
@@ -6076,9 +8902,10 @@ static bool g_gammaQualityRequested = false; // true for ANY low-res SR mode
 static bool g_gammaQualityCtorActive = false;
 static bool g_gammaQualityAllocated = false;
 static unsigned g_gammaQualityCriticalMask = 0;
-// Exact 1920x1080 optimal sizes from the MP-owned NGX mode query.
-// At startup these are provisional; NGX's own plan verifies them before use.
-static unsigned g_gammaInputW = 1920, g_gammaInputH = 1080;
+// Immutable for each engine-owned renderer generation; never read reduced
+// globals as display dimensions in a later world/composite phase.
+static unsigned g_gammaDisplayW=0,g_gammaDisplayH=0;
+static unsigned g_gammaInputW=0,g_gammaInputH=0;
 static int g_gammaMenuRequestedMode = 0;// from SAME settings.ini used by menu/MP
 static int g_gammaLastQueuedMode = -1;
 static unsigned long g_gammaSettingsLastPoll = 0;
@@ -6128,14 +8955,6 @@ using GammaOMSetRenderTargetsFn=void (STDMETHODCALLTYPE*)(ID3D11DeviceContext*,U
     ID3D11RenderTargetView* const*,ID3D11DepthStencilView*);
 static GammaOMSetRenderTargetsFn g_gammaOriginalOMSetRenderTargets=nullptr;
 static bool g_gammaNativePassHookReady=false;
-static unsigned GammaModeWidth(int mode) {
-    switch(mode){case 1:return 1280;case 2:return 1114;case 3:return 960;
-      case 4:return 640;default:return 1920;}
-}
-static unsigned GammaModeHeight(int mode) {
-    switch(mode){case 1:return 720;case 2:return 626;case 3:return 540;
-      case 4:return 360;default:return 1080;}
-}
 static int GammaReadSharedRequestedMode() {
     wchar_t mode[64]{};
     GetPrivateProfileStringW(L"DLAA",L"upscaler_mode",L"dlaa",mode,
@@ -6216,8 +9035,69 @@ static volatile LONG64 g_gammaAllocCalls=0;
 static volatile LONG64 g_gammaRendererCalls=0;
 static thread_local std::uintptr_t t_gammaCtorRenderer=0;
 static thread_local unsigned t_gammaCtorTargets=0;
+// Authenticate GAMMA's actual allocator names before treating a slot as a
+// scope handoff resource. MP keeps the exact known rc24 slot contract.
+struct GammaHandoffSlot {uintptr_t offset;const char* name;};
+static constexpr GammaHandoffSlot kGammaHandoffSlots[]={
+    {0x728,"$user$temp_zb"},{0x428,"$user$generic"},{0x438,"$user$albedo"},
+    {0x468,"$user$generic0"},{0x470,"$user$generic1"},{0x478,"$user$generic_temp"},
+    {0x480,"$user$viewport2"},{0x488,"$user$scopeRT"}};
+static unsigned g_gammaHandoffNamedMask=0;
 static std::uintptr_t g_gammaImageBase=0;
 static uintptr_t g_gammaRdataStart=0, g_gammaRdataEnd=0;
+
+static SceneHandoffProfile GammaSceneHandoffProfile() {
+    return {g_gammaInputW,g_gammaInputH,g_gammaDisplayW,g_gammaDisplayH,
+        g_gammaRendererGeneration,g_gammaFrameGlobalReduces,
+        reinterpret_cast<void*>(g_gammaLatestCtorRenderer),
+        g_gammaTrialEnabled && !g_gammaTrialRejected && g_gammaQualityRequested &&
+            g_gammaQualityAllocated && g_gammaSelectedMode!=0 && !t_gammaCtorRenderer,
+        t_gammaWorldFrameInside && (t_gammaScaledGlobalScope || t_gammaCompositeRestoredGlobals) &&
+            !(g_gammaPauseNativeEnabled && g_gammaPauseNativeRequested),
+        t_gammaScaledGlobalScope};
+}
+static ID3D11Texture2D* GammaSceneHandoffTexture(void* renderer,uintptr_t slot) {
+    for(unsigned i=0;i<_countof(kGammaHandoffSlots);++i)
+        if(slot==kGammaHandoffSlots[i].offset && (g_gammaHandoffNamedMask&(1u<<i)))
+            return GetTextureFromSlot(renderer,slot);
+    return nullptr;
+}
+static bool GammaSceneHandoffSpatialReady() {
+    return g_gammaOriginalDraw && g_gammaOriginalOMSetRenderTargets;
+}
+static void GammaSceneHandoffSpatialTarget(ID3D11DeviceContext* ctx,ID3D11RenderTargetView* target,
+    const D3D11_VIEWPORT& vp) {
+    // Inside the shared isolated context; no GAMMA final-draw or UI hooks.
+    g_gammaOriginalOMSetRenderTargets(ctx,1,&target,nullptr);
+    ctx->RSSetViewports(1,&vp);
+}
+static void GammaSceneHandoffSpatialDraw(ID3D11DeviceContext* ctx,ID3D11ShaderResourceView* input) {
+    ctx->PSSetShaderResources(0,1,&input);
+    g_gammaOriginalDraw(ctx,3,0);
+}
+static void STDMETHODCALLTYPE GammaSceneHandoffOM(ID3D11DeviceContext* ctx,UINT count,
+    ID3D11RenderTargetView* const* targets,ID3D11DepthStencilView* depth) {
+    auto* selected=MpSceneSelectDepth(ctx,count,targets,depth);
+    g_gammaOriginalOMSetRenderTargets(ctx,count,targets,selected);
+    MpSceneDepthBound(ctx,depth,selected);
+}
+static void GammaInstallSceneHandoffHooks(ID3D11DeviceContext* ctx) {
+    static bool attempted=false;
+    if(attempted || !ctx || ctx!=g_ngxContext || GetCurrentThreadId()!=g_renderTid)return;
+    attempted=true;
+    auto** vt=*reinterpret_cast<void***>(ctx);
+    if(!vt || !vt[33])return;
+    MH_STATUS om=MH_CreateHook(vt[33],reinterpret_cast<void*>(&GammaSceneHandoffOM),
+        reinterpret_cast<void**>(&g_gammaOriginalOMSetRenderTargets));
+    if(om==MH_OK){om=MH_EnableHook(vt[33]);if(om!=MH_OK)MH_RemoveHook(vt[33]);}
+    if(om!=MH_OK)g_gammaOriginalOMSetRenderTargets=nullptr;
+    if(om==MH_OK) {
+        MpInstallScopeCopyTrace(vt);
+        MpInstallSceneHandoff(vt,true);
+        if(g_mpSceneHandoffHooksReady)GammaInstallDepthSrvHooks(vt);
+    }
+    MpResolutionTrace(L"GAMMA_SCENE_HANDOFF_READY ready=%d om_status=%d built_in=1",g_mpSceneHandoffHooksReady?1:0,int(om));
+}
 
 static bool GammaReadName(const char* name, char (&buf)[80]) {
     const auto p=reinterpret_cast<uintptr_t>(name);
@@ -6247,8 +9127,15 @@ static void __fastcall GammaNamedAllocAudit(void* slot, const char* name, unsign
         slotValue>=t_gammaCtorRenderer+0x408 &&
         slotValue<t_gammaCtorRenderer+0x800 &&
         ((slotValue-t_gammaCtorRenderer)%8)==0;
+    if(inCtor && named) {
+        for(unsigned i=0;i<_countof(kGammaHandoffSlots);++i)
+            if(offset==kGammaHandoffSlots[i].offset) {
+                if(!_stricmp(readable,kGammaHandoffSlots[i].name))g_gammaHandoffNamedMask|=1u<<i;
+                else g_gammaHandoffNamedMask&=~(1u<<i);
+            }
+    }
     if(g_gammaQualityCtorActive && inCtor && named &&
-       w>=15 && h>=15 && w<=1920 && h<=1080) {
+       w>=15 && h>=15 && w<=g_gammaDisplayW && h<=g_gammaDisplayH) {
         // Exactly the multiplayer scaling classification: keep native UI,
         // scope/viewport and independent shadow dimensions at their sizes.
         const bool nativeTarget=!_stricmp(readable,"$user$ui") ||
@@ -6257,10 +9144,10 @@ static void __fastcall GammaNamedAllocAudit(void* slot, const char* name, unsign
         const bool independent=!_stricmp(readable,"$user$smap_depth") ||
             !_stricmp(readable,"$user$ssfx_water_waves");
         if(!nativeTarget && !independent) {
-            targetW=static_cast<unsigned>((static_cast<unsigned long long>(w)*g_gammaInputW+960)/1920);
-            targetH=static_cast<unsigned>((static_cast<unsigned long long>(h)*g_gammaInputH+540)/1080);
+            targetW=static_cast<unsigned>((static_cast<unsigned long long>(w)*g_gammaInputW+g_gammaDisplayW/2)/g_gammaDisplayW);
+            targetH=static_cast<unsigned>((static_cast<unsigned long long>(h)*g_gammaInputH+g_gammaDisplayH/2)/g_gammaDisplayH);
             targetW=std::max(1u,targetW);targetH=std::max(1u,targetH);
-            if(w==1920 && h==1080) {
+            if(w==g_gammaDisplayW && h==g_gammaDisplayH) {
                 if(offset==0x430)g_gammaQualityCriticalMask|=1u;
                 if(offset==0x728)g_gammaQualityCriticalMask|=2u;
                 if(offset==0x438)g_gammaQualityCriticalMask|=4u;
@@ -6284,6 +9171,7 @@ static void* __fastcall GammaConstructorAudit(void* renderer) {
     const auto priorTargets=t_gammaCtorTargets;
     t_gammaCtorRenderer=reinterpret_cast<uintptr_t>(renderer);
     t_gammaCtorTargets=0;
+    g_gammaHandoffNamedMask=0;
     g_gammaCtorThread=GetCurrentThreadId();
     GammaPollSharedMenu(true);
     GammaPollPauseCommand(true); // exact per-launch token + Lua pause lifecycle
@@ -6305,7 +9193,10 @@ static void* __fastcall GammaConstructorAudit(void* renderer) {
     }
     if(n>1 && g_gammaBootstrapPending) {
         g_gammaBootstrapPending=false;
+        // Retire even an unclaimed startup marker after any actual rebuild.
+        GammaWriteBootstrapRequest("consumed");
         ++g_gammaBootstrapQualityActivations;
+        MpResolutionTrace(L"GAMMA_BOOTSTRAP_CTOR_REBUILT call=%lld requested=%ls",n,ModeName(requestedMenuMode));
         Log(L"GAMMA_BOOTSTRAP_RENDERER_REBUILT ctor=%lld requested=%ls generation_before=%lld",
             n,ModeName(requestedMenuMode),g_gammaRendererGeneration);
     }
@@ -6324,13 +9215,13 @@ static void* __fastcall GammaConstructorAudit(void* renderer) {
         Log(L"GAMMA_PAUSE_CTOR_SELECTED generation=%lld requested=%ls actual=%ls",
             g_gammaRendererGeneration+1,ModeName(requestedMenuMode),ModeName(g_gammaSelectedMode));
     }
-    g_gammaQualityRequested=(g_gammaSelectedMode!=0);
-    g_gammaInputW=GammaModeWidth(g_gammaSelectedMode);
-    g_gammaInputH=GammaModeHeight(g_gammaSelectedMode);
-    // Never mutate a non-native renderer's allocations: only exact 1080p.
     const unsigned currentW=ReadOr<unsigned>(g_gammaImageBase+kGammaWidthRva);
     const unsigned currentH=ReadOr<unsigned>(g_gammaImageBase+kGammaHeightRva);
-    g_gammaQualityCtorActive=g_gammaQualityRequested && currentW==1920 && currentH==1080;
+    g_gammaDisplayW=currentW;g_gammaDisplayH=currentH;
+    g_gammaSelectedMode=SelectSceneDimensions(g_gammaSelectedMode,currentW,currentH,g_gammaInputW,g_gammaInputH);
+    g_gammaQualityRequested=(g_gammaSelectedMode!=0);
+    g_gammaQualityCtorActive=g_gammaQualityRequested && ValidOutputSize(currentW,currentH);
+    MpResolutionTrace(L"GAMMA_CTOR_MODE_DYNAMIC mode=%ls input=%ux%u output=%ux%u",ModeName(g_gammaSelectedMode),g_gammaInputW,g_gammaInputH,currentW,currentH);
     g_gammaQualityCriticalMask=0;
     g_gammaQualityAllocated=false;
     Log(L"GAMMA_CTOR_ENTER call=%lld renderer=%p quality_request=%d globals=%ux%u",n,renderer,
@@ -6346,6 +9237,7 @@ static void* __fastcall GammaConstructorAudit(void* renderer) {
             n,g_gammaQualityCriticalMask,g_gammaQualityCtorActive?1:0);
     GammaCacheKnownRasterTextures(renderer);
     ++g_gammaRendererGeneration;
+    MpResolutionTrace(L"GAMMA_SCENE_HANDOFF_NAMES generation=%lld mask=0x%X",g_gammaRendererGeneration,g_gammaHandoffNamedMask);
     GammaWritePauseStatus(); // Lua must verify allocated mode before another restart
     Log(L"GAMMA_CTOR_RETURN call=%lld renderer=%p original_result=%p named_alloc_calls=%u quality_allocated=%d critical_mask=0x%X generation=%lld",
         n,renderer,result,t_gammaCtorTargets,g_gammaQualityAllocated?1:0,
@@ -6430,8 +9322,8 @@ static bool GammaRasterScope(ID3D11DeviceContext* ctx) {
     return !kGammaBoundaryTraceOnly && g_gammaRasterHooksReady && g_gammaQualityRequested &&
         g_gammaQualityAllocated && t_gammaWorldFrameInside &&
         ctx==g_ngxContext && GetCurrentThreadId()==g_renderTid &&
-        g_gammaInputW && g_gammaInputH && g_displayWidth==1920 &&
-        g_displayHeight==1080;
+        g_gammaInputW && g_gammaInputH && ValidOutputSize(g_gammaDisplayW,g_gammaDisplayH) &&
+        g_displayWidth==g_gammaDisplayW && g_displayHeight==g_gammaDisplayH;
 }
 static void GammaNormalizeRaster(ID3D11DeviceContext* ctx,const wchar_t* why) {
     if(!GammaRasterScope(ctx) || !g_gammaRasterCurrentRole ||
@@ -6439,15 +9331,15 @@ static void GammaNormalizeRaster(ID3D11DeviceContext* ctx,const wchar_t* why) {
     const unsigned tw=g_gammaRasterCurrentW,th=g_gammaRasterCurrentH;
     if(!tw || !th)return;
     const bool scaled=g_gammaRasterCurrentRole==1;
-    const unsigned oldW=scaled ? unsigned((static_cast<unsigned long long>(tw)*1920u+g_gammaInputW/2u)/g_gammaInputW) : g_gammaInputW;
-    const unsigned oldH=scaled ? unsigned((static_cast<unsigned long long>(th)*1080u+g_gammaInputH/2u)/g_gammaInputH) : g_gammaInputH;
+    const unsigned oldW=scaled ? unsigned((static_cast<unsigned long long>(tw)*g_gammaDisplayW+g_gammaInputW/2u)/g_gammaInputW) : g_gammaInputW;
+    const unsigned oldH=scaled ? unsigned((static_cast<unsigned long long>(th)*g_gammaDisplayH+g_gammaInputH/2u)/g_gammaInputH) : g_gammaInputH;
     D3D11_VIEWPORT v{};
     UINT n=1;
     ctx->RSGetViewports(&n,&v);
     if(n==1 && v.TopLeftX==0.f && v.TopLeftY==0.f &&
        ((v.Width==float(oldW) && v.Height==float(oldH)) ||
         (scaled && tw==g_gammaInputW && th==g_gammaInputH &&
-         v.Width==1920.f && v.Height==1080.f))) {
+         v.Width==float(g_gammaDisplayW) && v.Height==float(g_gammaDisplayH)))) {
         if(v.Width!=float(tw) || v.Height!=float(th)) {
             const float priorW=v.Width,priorH=v.Height;
             v.Width=float(tw);v.Height=float(th);
@@ -6465,7 +9357,7 @@ static void GammaNormalizeRaster(ID3D11DeviceContext* ctx,const wchar_t* why) {
     if(count==1 && rect.left==0 && rect.top==0 &&
        ((rect.right==LONG(oldW) && rect.bottom==LONG(oldH)) ||
         (scaled && tw==g_gammaInputW && th==g_gammaInputH &&
-         rect.right==1920 && rect.bottom==1080))) {
+         rect.right==LONG(g_gammaDisplayW) && rect.bottom==LONG(g_gammaDisplayH)))) {
         if(rect.right!=LONG(tw) || rect.bottom!=LONG(th)) {
             const LONG priorW=rect.right,priorH=rect.bottom;
             rect.right=LONG(tw);rect.bottom=LONG(th);
@@ -6554,7 +9446,7 @@ static void STDMETHODCALLTYPE GammaOMSetRenderTargetsAdapter(ID3D11DeviceContext
             else ++g_gammaNativeRtvBindings;
             ++g_gammaRasterOmBindings;
             if(g_gammaRasterOmBindings<=12 || (g_gammaRasterOmBindings%900)==0)
-                Log(L"GAMMA_RASTER_TARGET_BIND frame=%u role=%ls target=%p size=%ux%u slot=%u count=%lld engine_globals=1920x1080",
+                Log(L"GAMMA_RASTER_TARGET_BIND frame=%u role=%ls target=%p size=%ux%u slot=%u count=%lld engine_globals=engine_selected",
                     ReadEngineFrame(),role==1?L"SCENE":L"NATIVE",
                     tex,d.Width,d.Height,i,g_gammaRasterOmBindings);
         } else ++g_gammaRasterUnknownBinds;
@@ -6780,6 +9672,12 @@ static bool GammaVisibleSubstitute(ID3D11DeviceContext* ctx,ID3D11Texture2D* sce
     bool valid=true;
     D3D11_SHADER_RESOURCE_VIEW_DESC requested{};
     for(unsigned i=0;i<4;++i) {
+        // GAMMA's Quality trace shows original scene color in PS t0 AND t1.
+        // Only substitute the verified primary presentation slot (t1) for
+        // DLSS, leaving t0 in the engine's control for custom composition.
+        // Do not alter the proven native-size DLAA path.
+        if(g_gammaQualityRequested && g_gammaQualityAllocated && i!=1u)
+            continue;
         if(!views[i])continue;
         ID3D11Resource* resource=nullptr;
         views[i]->GetResource(&resource);
@@ -6842,6 +9740,9 @@ static bool GammaVisibleSubstitute(ID3D11DeviceContext* ctx,ID3D11Texture2D* sce
         return false;
     }
     g_gammaVisibleBindingActive=true;
+    if(g_scopeProbeEnabled && ReadEngineFrame()%120==0)
+        MpResolutionTrace(L"SCOPE_HANDOFF adapter=GAMMA replacement=1 frame=%u slots=%u",
+            ReadEngineFrame(),count);
     return true;
 }
 // This mirrors the MP final-composite native viewport/scissor correction.
@@ -6860,7 +9761,7 @@ static bool GammaPrepareQualityRaster(ID3D11DeviceContext* ctx,unsigned frame) {
     ++g_gammaRasterCompositeSamples;
     if(g_gammaRasterCompositeSamples<=8 || (g_gammaRasterCompositeSamples%600)==0)
         Log(L"GAMMA_RASTER_COMPOSITE frame=%u viewport_before=%.0fx%.0f origin=%.0f,%.0f "
-            L"scissor_count=%u scissor_first=%ld,%ld,%ld,%ld output=1920x1080 "
+            L"scissor_count=%u scissor_first=%ld,%ld,%ld,%ld output=engine_selected "
             L"raster_target_role=%u raster_target=%ux%u",
             frame,g_gammaQualityPriorViewport.Width,g_gammaQualityPriorViewport.Height,
             g_gammaQualityPriorViewport.TopLeftX,g_gammaQualityPriorViewport.TopLeftY,
@@ -6870,7 +9771,7 @@ static bool GammaPrepareQualityRaster(ID3D11DeviceContext* ctx,unsigned frame) {
             g_gammaQualityPriorScissorCount?g_gammaQualityPriorScissors[0].right:0,
             g_gammaQualityPriorScissorCount?g_gammaQualityPriorScissors[0].bottom:0,
             g_gammaRasterCurrentRole,g_gammaRasterCurrentW,g_gammaRasterCurrentH);
-    const D3D11_VIEWPORT native{0.f,0.f,1920.f,1080.f,
+    const D3D11_VIEWPORT native{0.f,0.f,float(g_gammaDisplayW),float(g_gammaDisplayH),
         g_gammaQualityPriorViewport.MinDepth,g_gammaQualityPriorViewport.MaxDepth};
     ctx->RSSetViewports(1,&native);
     if(g_gammaQualityPriorScissorCount==1 &&
@@ -6878,7 +9779,7 @@ static bool GammaPrepareQualityRaster(ID3D11DeviceContext* ctx,unsigned frame) {
        g_gammaQualityPriorScissors[0].top==0 &&
        g_gammaQualityPriorScissors[0].right==static_cast<LONG>(g_gammaInputW) &&
        g_gammaQualityPriorScissors[0].bottom==static_cast<LONG>(g_gammaInputH)) {
-        const D3D11_RECT full{0,0,1920,1080};
+        const D3D11_RECT full{0,0,LONG(g_gammaDisplayW),LONG(g_gammaDisplayH)};
         ctx->RSSetScissorRects(1,&full);
     }
     g_gammaQualityRasterActive=true;
@@ -7147,6 +10048,15 @@ static bool GammaVisibleEvaluateAndBind(ID3D11DeviceContext* ctx,unsigned frame)
     if(!ctx || ctx!=g_ngxContext || g_gammaVisibleFault ||
        !g_ngxDevice || !g_feature || !g_params || g_state!=1 ||
        frame==g_gammaVisibleLastFrame || GetCurrentThreadId()!=g_renderTid) return false;
+    if(MpSceneHandoffWorld(ctx) && g_mpSceneDepth.scene &&
+       g_mpSceneDepth.lastSnapshotWorld!=GetSceneHandoffProfile().world) {
+        g_gammaHistoryResetPending=true;
+        static unsigned misses=0;
+        if(++misses<=8 || misses%600==0)
+            MpResolutionTrace(L"GAMMA_SCENE_SNAPSHOT_NO_EVAL frame=%u n=%u missing_current_snapshot=1",frame,misses);
+        return false;
+    }
+    GammaDepthSrvIsolation isolateDepthSrvs;
     if(g_gammaPresetRecreatePending) {
         // Shared MP feature-mode recreation, on the validated draw thread,
         // without changing engine texture sizes or the output binding.
@@ -7480,6 +10390,11 @@ static bool GammaTryCompositeEvaluation(ID3D11DeviceContext* ctx,UINT primitives
 }
 
 static void STDMETHODCALLTYPE GammaDrawAudit(ID3D11DeviceContext* ctx,UINT vertices,UINT first) {
+    if(g_scopeProbeEnabled) {
+        void* renderer=reinterpret_cast<void*>(g_gammaLatestCtorRenderer);
+        ScopeTraceCandidate(ctx,false,vertices,_ReturnAddress(),
+            g_gammaVisibleSource[0],renderer?GetTextureFromSlot(renderer,0x488):nullptr);
+    }
     ++g_gammaTrialDraws;
     // Nonindexed draws are not the verified six-index back-buffer composite.
     const bool prepared=GammaTryCompositeEvaluation(ctx,vertices,false,_ReturnAddress());
@@ -7496,6 +10411,11 @@ static void STDMETHODCALLTYPE GammaDrawAudit(ID3D11DeviceContext* ctx,UINT verti
     }
 }
 static void STDMETHODCALLTYPE GammaDrawIndexedAudit(ID3D11DeviceContext* ctx,UINT indices,UINT first,INT baseVertex) {
+    if(g_scopeProbeEnabled) {
+        void* renderer=reinterpret_cast<void*>(g_gammaLatestCtorRenderer);
+        ScopeTraceCandidate(ctx,true,indices,_ReturnAddress(),
+            g_gammaVisibleSource[0],renderer?GetTextureFromSlot(renderer,0x488):nullptr);
+    }
     ++g_gammaTrialDraws;
     if(indices==6) {
         const LONG64 sample=InterlockedIncrement64(&g_gammaRawIndexedSixCalls);
@@ -7594,18 +10514,22 @@ static bool GammaRecreateAfterRendererRebuild(ID3D11Device* newDevice) {
         Log(L"GAMMA_REINIT_REFUSED reason=DEVICE_OR_NGX_CONTEXT_CHANGED state=%d",g_state);
         g_gammaTrialRejected=true;return false;
     }
-    ID3DDeviceContextState* previous=nullptr;
-    g_context1->SwapDeviceContextState(g_isolatedState,&previous);
-    if(!previous) {g_gammaTrialRejected=true;return false;}
     const int mode=g_gammaSelectedMode;
     const unsigned w=g_gammaInputW;
     const unsigned h=g_gammaInputH;
-    if(mode && (!g_srPlans[mode].valid || g_srPlans[mode].width!=w ||
+    if(!ValidOutputSize(g_gammaDisplayW,g_gammaDisplayH))return false;
+    const bool planned=EnsureOutputPlans(g_gammaDisplayW,g_gammaDisplayH);
+    if(mode && (!planned || !g_srPlans[mode].valid || g_srPlans[mode].width!=w ||
                 g_srPlans[mode].height!=h)) {
         Log(L"GAMMA_SHARED_MODE_REFUSED mode=%ls planned=%ux%u actual_sdk=%ux%u valid=%d",
             ModeName(mode),w,h,g_srPlans[mode].width,g_srPlans[mode].height,g_srPlans[mode].valid?1:0);
+        MpResolutionTrace(L"GAMMA_INPUT_PLAN_MISMATCH mode=%ls actual=%ux%u sdk=%ux%u output=%ux%u",ModeName(mode),w,h,g_srPlans[mode].width,g_srPlans[mode].height,g_gammaDisplayW,g_gammaDisplayH);
         g_gammaTrialRejected=true;return false;
     }
+    ID3DDeviceContextState* previous=nullptr;
+    g_context1->SwapDeviceContextState(g_isolatedState,&previous);
+    if(!previous) {g_gammaTrialRejected=true;return false;}
+    g_displayWidth=g_gammaDisplayW;g_displayHeight=g_gammaDisplayH;
     SetFeatureModeParams(mode,w,h);
     const bool scratch=RefreshScratchForMode();
     const NVSDK_NGX_Result result=scratch ?
@@ -7619,6 +10543,7 @@ static bool GammaRecreateAfterRendererRebuild(ID3D11Device* newDevice) {
         g_activeMode=mode;g_activeRenderWidth=w;g_activeRenderHeight=h;
         g_state=1;g_gammaHistoryResetPending=true;
         ++g_gammaReinitialized;
+        MpResolutionTrace(L"GAMMA_OUTPUT_RECREATED output=%ux%u input=%ux%u mode=%ls",g_displayWidth,g_displayHeight,w,h,ModeName(mode));
     } else {g_gammaTrialRejected=true;g_state=2;}
     Log(L"GAMMA_RENDERER_REINIT mode=%ls result=0x%08X success=%d generation=%lld count=%lld",
         ModeName(mode),unsigned(result),ok?1:0,g_gammaRendererGeneration,g_gammaReinitialized);
@@ -7676,7 +10601,7 @@ static void GammaTryNativeTrialStartup() {
     bool ok=false;
     if(rebuilding)ok=GammaRecreateAfterRendererRebuild(device);
     else {
-        ok=InitializeNgx(device,1920,1080);
+        ok=InitializeNgx(device,g_gammaDisplayW,g_gammaDisplayH);
         if(ok) {
             g_state=1;
             if(g_gammaQualityRequested) {
@@ -7684,8 +10609,8 @@ static void GammaTryNativeTrialStartup() {
                 // recreation, but real GAMMA 1280x720 engine targets.
                 ok=EnsureIsolatedContext() && RecreateFeature(
                     g_gammaSelectedMode,g_gammaInputW,g_gammaInputH);
-                Log(L"GAMMA_SHARED_MODE_FEATURE success=%d mode=%ls input=%ux%u output=1920x1080",
-                    ok?1:0,ModeName(g_gammaSelectedMode),g_gammaInputW,g_gammaInputH);
+                Log(L"GAMMA_SHARED_MODE_FEATURE success=%d mode=%ls input=%ux%u output=%ux%u",
+                    ok?1:0,ModeName(g_gammaSelectedMode),g_gammaInputW,g_gammaInputH,g_gammaDisplayW,g_gammaDisplayH);
             }
         }
     }
@@ -7700,15 +10625,18 @@ static void GammaTryNativeTrialStartup() {
         // v070 verified they see zero OM/VP/SC calls, even without filters.
         // Instead native resolution is restored at the exact engine composite.
         const bool drawHooksReady=GammaInstallDrawHooks(ctx);
+        // Install during native bootstrap, before the first reduced world frame.
+        if(drawHooksReady)GammaInstallSceneHandoffHooks(ctx);
         if(g_gammaBootstrapPending && !g_gammaQualityRequested && drawHooksReady) {
             const bool requestReady=GammaWriteBootstrapRequest();
+            MpResolutionTrace(L"GAMMA_BOOTSTRAP_REQUEST ready=%d actor_dispatch=1",requestReady?1:0);
             Log(L"GAMMA_BOOTSTRAP_NATIVE_NGX_READY marker=%d scene_native=1 "
                 L"draw_hooks_installed=1 next=ONE_ENGINE_VID_RESTART",
                 requestReady?1:0);
         }
-        Log(L"GAMMA_VISIBLE_READY shared_ngx=1 feature_created=1 draw_hooks=%d verified_engine_composite=1 rtv_audit=%d eval=continuous mode=%ls input=%ux%u output=1920x1080 copyback=0 reinit=%d",
+        Log(L"GAMMA_VISIBLE_READY shared_ngx=1 feature_created=1 draw_hooks=%d verified_engine_composite=1 rtv_audit=%d eval=continuous mode=%ls input=%ux%u output=%ux%u copyback=0 reinit=%d",
             drawHooksReady?1:0,rtvAuditReady?1:0,
-            ModeName(g_gammaSelectedMode),requestedW,requestedH,rebuilding?1:0);
+            ModeName(g_gammaSelectedMode),requestedW,requestedH,g_gammaDisplayW,g_gammaDisplayH,rebuilding?1:0);
     } else {
         g_gammaTrialRejected=true;
         Log(L"GAMMA_NATIVE_TRIAL_REFUSED reason=NGX_INITIALIZATION_FAILED original_rendering_retained=1");
@@ -7728,8 +10656,8 @@ static void __fastcall GammaVerifiedFinalCompositeHook(void* renderer) {
        renderer==reinterpret_cast<void*>(g_gammaLatestCtorRenderer) &&
        g_gammaQualityAllocated && g_gammaQualityRequested &&
        beforeW==g_gammaInputW && beforeH==g_gammaInputH) {
-        *reinterpret_cast<volatile unsigned*>(g_gammaImageBase+kGammaWidthRva)=1920;
-        *reinterpret_cast<volatile unsigned*>(g_gammaImageBase+kGammaHeightRva)=1080;
+        *reinterpret_cast<volatile unsigned*>(g_gammaImageBase+kGammaWidthRva)=g_gammaDisplayW;
+        *reinterpret_cast<volatile unsigned*>(g_gammaImageBase+kGammaHeightRva)=g_gammaDisplayH;
         t_gammaScaledGlobalScope=false;
         t_gammaCompositeRestoredGlobals=true;
         restored=true;
@@ -7848,10 +10776,12 @@ static void __fastcall GammaWorldFrameAudit(void* scene) {
     t_gammaWorldFrameInside=true;
     g_gammaRasterCurrentRole=0;
     g_gammaRasterCurrentW=g_gammaRasterCurrentH=0;
+    const LONG64 frameGeneration=g_gammaRendererGeneration;
     bool reducedThisFrame=false;
     if(!previousFrameScope && g_gammaTrialEnabled && !g_gammaTrialRejected &&
        g_gammaQualityRequested && g_gammaQualityAllocated && level && hud &&
-       !nativePauseFrame && displayW==1920 && displayH==1080 &&
+       !nativePauseFrame && ValidOutputSize(g_gammaDisplayW,g_gammaDisplayH) &&
+       displayW==g_gammaDisplayW && displayH==g_gammaDisplayH &&
        g_gammaLatestCtorRenderer && g_gammaInputW>0 && g_gammaInputH>0 &&
        g_gammaOriginalFinalComposite) {
         // Exact display dimension checks protect against renderer changes.
@@ -7869,14 +10799,16 @@ static void __fastcall GammaWorldFrameAudit(void* scene) {
         ++g_gammaWorldUnscaledFrames;
         if(g_gammaWorldUnscaledFrames<=8 || g_gammaWorldUnscaledFrames%1200==0)
             Log(L"GAMMA_ENGINE_SCENE_LOW_SKIPPED frame=%u current=%ux%u "
-                L"expected_native=1920x1080 active_renderer=%d final_hook=%d count=%lld",
+                L"expected_native=engine_selected active_renderer=%d final_hook=%d count=%lld",
                 ReadEngineFrame(),displayW,displayH,
                 g_gammaLatestCtorRenderer?1:0,g_gammaOriginalFinalComposite?1:0,
                 g_gammaWorldUnscaledFrames);
     }
+    if(reducedThisFrame)GammaDepthSrvWorldBegin(g_ngxContext);
     if(g_gammaOriginalFullFrame)g_gammaOriginalFullFrame(scene);
+    if(reducedThisFrame)GammaDepthSrvWorldEnd(g_ngxContext);
     // Fallback for menu/aborted compositor paths; never leak reduced dimensions.
-    if(reducedThisFrame) {
+    if(reducedThisFrame && frameGeneration==g_gammaRendererGeneration) {
         const unsigned actualW=ReadOr<unsigned>(module+kGammaWidthRva);
         const unsigned actualH=ReadOr<unsigned>(module+kGammaHeightRva);
         if(actualW!=displayW || actualH!=displayH) {
@@ -8043,17 +10975,16 @@ static DWORD GammaPassiveStartup(std::uintptr_t base) {
     g_gammaPauseNativeEnabled=GetPrivateProfileIntW(L"GAMMA_PAUSE_NATIVE",L"enabled",1,cfg)!=0;
     g_gammaPauseRestartEnabled=GetPrivateProfileIntW(L"GAMMA_PAUSE_NATIVE",L"rebuild_on_pause",1,cfg)!=0;
     const bool gammaPauseFlag=g_gammaPauseNativeEnabled && GammaWritePauseFlag();
-    Log(L"GAMMA_PAUSE_NATIVE_PROFILE enabled=%d rebuild_on_pause=%d token_gate=%d menu=1920x1080",
+    Log(L"GAMMA_PAUSE_NATIVE_PROFILE enabled=%d rebuild_on_pause=%d token_gate=%d menu=engine_selected",
         g_gammaPauseNativeEnabled?1:0,g_gammaPauseRestartEnabled?1:0,gammaPauseFlag?1:0);
     g_gammaTrialEnabled=GetPrivateProfileIntW(L"GAMMA_NATIVE_DLAA_TRIAL",L"enabled",1,cfg)!=0;
     // v078 intentionally ignores the deprecated GAMMA-only mode INI.
     // Mode ownership is the already-shipped Video > Basic Lua UI's settings.ini.
     g_gammaSelectedMode=g_gammaMenuRequestedMode;
     g_gammaQualityRequested=(g_gammaSelectedMode!=0);
-    g_gammaInputW=GammaModeWidth(g_gammaSelectedMode);
-    g_gammaInputH=GammaModeHeight(g_gammaSelectedMode);
-    Log(L"GAMMA_MODE_SOURCE source=SHARED_MENU mode=%ls input=%ux%u output=1920x1080 deprecated_gamma_ini_ignored=1",
-        ModeName(g_gammaSelectedMode),g_gammaInputW,g_gammaInputH);
+    // Constructor snapshots the engine-selected output; no guessed desktop size.
+    Log(L"GAMMA_MODE_SOURCE source=SHARED_MENU mode=%ls dimensions=ENGINE_CONSTRUCTOR deprecated_gamma_ini_ignored=1",
+        ModeName(g_gammaSelectedMode));
     const bool requestedCopyback=GetPrivateProfileIntW(L"GAMMA_NATIVE_DLAA_TRIAL",L"copyback",0,cfg)!=0;
     g_gammaTrialCopyback=false;  // native GAMMA never overwrites an engine texture
     if(requestedCopyback)
@@ -8062,7 +10993,7 @@ static DWORD GammaPassiveStartup(std::uintptr_t base) {
         Log(L"GAMMA_NATIVE_TRIAL_REFUSED reason=WORLD_FRAME_HOOK_DISABLED");
         g_gammaTrialEnabled=false;
     }
-    Log(L"GAMMA_VISIBLE_CONFIG enabled=%d copyback=%d ngx_eval=continuous detached_inputs=1 handoff=draw_time_srv mode=%ls input_contract=SDK_MODE_PLAN output=1920x1080 jitter_hook=0 pause=native_on_verified_menu strict_descriptors=1 warmup_once=48 sticky_after=1 output_filter=DXGI_USAGE_BACK_BUFFER rebuild_rearm=1",
+    Log(L"GAMMA_VISIBLE_CONFIG enabled=%d copyback=%d ngx_eval=continuous detached_inputs=1 handoff=draw_time_srv mode=%ls input_contract=SDK_MODE_PLAN output=engine_selected jitter_hook=0 pause=native_on_verified_menu strict_descriptors=1 warmup_once=48 sticky_after=1 output_filter=DXGI_USAGE_BACK_BUFFER rebuild_rearm=1",
         g_gammaTrialEnabled?1:0,g_gammaTrialCopyback?1:0,ModeName(g_gammaSelectedMode));
     Log(L"GAMMA_PROBE_CONFIG enabled=%d renderer_hook=%d world_frame_hook=%d constructor_and_allocator=1 quality_scaling=%d pause=0",enabled?1:0,rendererEnabled?1:0,worldFrameEnabled?1:0,g_gammaQualityRequested?1:0);
     if(!enabled) {Log(L"GAMMA_PROBE_DISABLED no_hooks=1");return 0;}
@@ -8107,8 +11038,8 @@ static DWORD WINAPI Startup(LPVOID) {
         if (slash) *slash = L'\0';
         wcscpy_s(g_dllDir, modulePath);
     }
-    // One profiling policy for MP and GAMMA. The GAMMA v078 renderer adapter
-    // and its legacy v078.ini settings lookup remain untouched.
+    // One profiling policy for MP and GAMMA. Scope experiments are retired;
+    // release diagnostics remain optional for the built-in resource handoff.
     wchar_t profileConfig[MAX_PATH + 96]{};
     swprintf_s(profileConfig,L"%ls\\anomaly_ngx_v085.ini",g_dllDir);
     g_releaseDiagnosticsEnabled=GetPrivateProfileIntW(
@@ -8150,6 +11081,15 @@ static DWORD WINAPI Startup(LPVOID) {
     Log(L"SR_PROFILE_DETECT sha256=%ls selected=%ls",exeSha256,
         profile==SrExeProfile::MultiplayerV053?L"MULTIPLAYER_V053":
         profile==SrExeProfile::GammaPassiveV077?L"GAMMA_VISIBLE_V078":L"UNSUPPORTED");
+    // One startup-only marker for BOTH adapters when diagnostics are enabled.
+    // Routine Log() is a production no-op, so without this a GAMMA session
+    // may have no output even when its INI successfully enabled diagnostics.
+    // Do not disclose full executable paths, file hashes, or user identity.
+    MpResolutionTrace(L"NGX_DIAGNOSTIC_PROFILE adapter=%ls scope_trace=%d "
+        L"config=DLL_DIRECTORY log=TEMP\\anomaly_ngx_bridge_v085.log",
+        profile==SrExeProfile::MultiplayerV053?L"MP":
+        profile==SrExeProfile::GammaPassiveV077?L"GAMMA":L"UNSUPPORTED",
+        g_scopeProbeEnabled?1:0);
     MpOptionalCompatibilityReport(profileConfig,exeSha256,
         profile==SrExeProfile::GammaPassiveV077?2:(profile==SrExeProfile::MultiplayerV053?1:0));
     if(profile==SrExeProfile::Unsupported) {
@@ -8196,6 +11136,11 @@ static DWORD WINAPI Startup(LPVOID) {
         L"MP_SHADER_HOTPATH", L"validation_mode", 3, v088Ini));
     g_v091ValidationMode = requestedValidationMode >= 0 &&
         requestedValidationMode <= 3 ? requestedValidationMode : 3;
+    MpResolutionTrace(L"MP_JITTER_POLICY fixed=1 native_phases=8 "
+        L"quality=18 balanced=24 performance=32 ultra_performance=72 "
+        L"select_from_allocated_renderer=1 ini_override=0 "
+        L"strength_default=80 render_over_output_scale=1 "
+        L"projection_ssfx_ngx_share_effective_jitter=1");
     if (g_v088DiagnosticsEnabled)
         Log(L"V091_CONFIG validation_mode=%d requested=%d "
             L"build_tag=V091_MP_SHADER_VALIDATION "
@@ -8230,8 +11175,6 @@ static DWORD WINAPI Startup(LPVOID) {
         g_srResetProbeEnabled = GetPrivateProfileIntW(L"SR_RESET_PROBE", L"enabled", 0, settingsPath) != 0;
         g_srReconfigureAtConstructor = GetPrivateProfileIntW(L"SR_LIVE_SWITCH", L"apply_on_renderer_reconstruction", 1, settingsPath) != 0;
         g_srLogConstructorStacks = GetPrivateProfileIntW(L"SR_LIVE_SWITCH", L"log_constructor_callers", 0, settingsPath) != 0;
-        g_srNativeViewportFix = GetPrivateProfileIntW(L"SR_NATIVE_COMPOSITE", L"restore_viewport", 1, settingsPath) != 0;
-        g_srNativeScissorFix = GetPrivateProfileIntW(L"SR_NATIVE_COMPOSITE", L"restore_scissor", 1, settingsPath) != 0;
         g_srNativeMenuOptIn = GetPrivateProfileIntW(L"SR_NATIVE_MENU", L"enabled", 1, settingsPath) != 0;
         g_srNativeGeneric01OptIn = GetPrivateProfileIntW(L"SR_UI_NATIVE_GENERIC01",L"enabled",0,settingsPath)!=0;
         g_srNativeGeneric0 = GetPrivateProfileIntW(L"SR_UI_NATIVE_GENERIC01",L"generic0",1,settingsPath)!=0;
@@ -8250,12 +11193,6 @@ static DWORD WINAPI Startup(LPVOID) {
             GetPrivateProfileIntW(L"SR_MP_NATIVE_MENUS",L"main_menu_native",1,settingsPath)!=0;
         g_pauseAutoEnabled=g_mpNativeMenusEnabled &&
             GetPrivateProfileIntW(L"SR_MP_NATIVE_MENUS",L"pause_menu_native",1,settingsPath)!=0;
-        g_srUiNativeRasterEnabled=GetPrivateProfileIntW(L"SR_UI_NATIVE_RASTER",L"enabled",1,settingsPath)!=0;
-        g_srUiRasterGeneric01=GetPrivateProfileIntW(L"SR_UI_NATIVE_RASTER",L"generic01",0,settingsPath)!=0;
-        g_srUiRasterOutside=GetPrivateProfileIntW(L"SR_UI_NATIVE_RASTER",L"outside_world",1,settingsPath)!=0;
-        g_srUiRasterInsideOther=GetPrivateProfileIntW(L"SR_UI_NATIVE_RASTER",L"inside_world_other",1,settingsPath)!=0;
-        g_srUiRasterScissor=GetPrivateProfileIntW(L"SR_UI_NATIVE_RASTER",L"restore_scissor",1,settingsPath)!=0;
-        g_srUiRasterNamedInsideOnly=GetPrivateProfileIntW(L"SR_UI_NATIVE_RASTER",L"inside_world_named_only",0,settingsPath)!=0;
         if (g_srScaleOptIn || g_srReconfigureAtConstructor) g_srAllocationAuditEnabled=true;
         g_srAllocationLogLimit = static_cast<unsigned>(GetPrivateProfileIntW(L"SR_ALLOCATION_AUDIT", L"max_named_entries", 144, settingsPath));
         if (g_srAllocationLogLimit > 512) g_srAllocationLogLimit = 512;
@@ -8266,6 +11203,7 @@ static DWORD WINAPI Startup(LPVOID) {
         g_initialGuardMode = GetPrivateProfileIntW(L"DLAA", L"guard_mode", 0, settingsPath);
         g_initialGuardMode = 0; // disabled by user preference
     }
+MpResolutionTrace(L"SCENE_HANDOFF_RC25 adapter=MP built_in=1 legacy_scope_options_ignored=1");
 Log(L"SR_MP_NATIVE_MENUS_CONFIG enabled=%d main_menu_native=%d pause_menu_native=%d gameplay_mode_saved=1",
     g_mpNativeMenusEnabled?1:0,g_mpMainMenuNativeFirst?1:0,g_pauseAutoEnabled?1:0);
 wchar_t localApp[MAX_PATH]{};
@@ -8276,6 +11214,10 @@ if (localApp[0])
 if (localApp[0]) {
     swprintf_s(g_pauseAutoMarker,L"%ls\\anomaly_ngx\\pause_auto.trigger",localApp);
     swprintf_s(g_pauseAutoAck,L"%ls\\anomaly_ngx\\pause_auto.ack",localApp);
+    swprintf_s(g_mpPauseEarlyPath,L"%ls\\anomaly_ngx\\pause_auto.early",localApp);
+    swprintf_s(g_mpPauseStatusPath,L"%ls\\anomaly_ngx\\pause_auto.status",localApp);
+    DeleteFileW(g_mpPauseEarlyPath);
+    DeleteFileW(g_mpPauseStatusPath);
     swprintf_s(g_mpBootstrapAckPath,L"%ls\\anomaly_ngx\\mp_bootstrap_v080.ack",localApp);
     // Single-source-of-truth opt-in: synchronize the Lua gate with the
     // DLL-local INI automatically. The user never creates a flag by hand.
@@ -8318,7 +11260,7 @@ Log(L"SR_PAUSE_AUTO_CONFIG enabled=%d lua_events=1 confirmed_d3d_candidate=1 tem
     g_pauseAutoEnabled?1:0,g_pauseAutoMarker);
 Log(L"SR_UI_NATIVE_GENERIC_CONFIG enabled=%d generic0=%d generic1=%d startup_and_reconstruction_only=1 no_pointer_swaps=1",
     g_srNativeGeneric01OptIn?1:0,g_srNativeGeneric0?1:0,g_srNativeGeneric1?1:0);
-Log(L"SR_UI_NATIVE_RASTER_CONFIG enabled=%d generic01=%d outside_world=%d inside_world_other=%d inside_named_only=%d scissor=%d native_targets_only=1",
+Log(L"SR_UI_NATIVE_RASTER_POLICY fixed=1 enabled=%d generic01=%d outside_world=%d inside_world_other=%d inside_named_only=%d scissor=%d native_targets_only=1 ini_override=0",
     g_srUiNativeRasterEnabled?1:0,g_srUiRasterGeneric01?1:0,g_srUiRasterOutside?1:0,
     g_srUiRasterInsideOther?1:0,g_srUiRasterNamedInsideOnly?1:0,g_srUiRasterScissor?1:0);
 Log(L"SR_PAUSE_DIAG_CONFIG enabled=%d marker=%ls window_frames=120 "
@@ -8343,14 +11285,16 @@ Log(L"SR_UI_TRACE_CONFIG enabled=%d marker=%ls budget=120_om_120_rs_180_draw rea
     Log(L"SR_RESET_PROBE_CONFIG enabled=%d passive=1 vid_restart_is_manual=1 no_target_bank=1",g_srResetProbeEnabled?1:0);
     Log(L"SR_LIVE_SWITCH_CONFIG adopt_on_reconstruction=%d log_constructor_callers=%d trigger=ENGINE_MANAGED_ONLY auto_vid_restart=0",
         g_srReconfigureAtConstructor?1:0,g_srLogConstructorStacks?1:0);
-    Log(L"SR_NATIVE_COMPOSITE_CONFIG viewport=%d scissor=%d scaled_only=1 output=1920x1080",
-        g_srNativeViewportFix?1:0,g_srNativeScissorFix?1:0);
+    Log(L"SR_NATIVE_COMPOSITE_CONFIG viewport=%d scissor=%d scoped_backbuffer=%d "
+        L"verified_native_intermediate=%d method=OUTPUT_VALIDATED_DRAW_SIX_SCOPED",
+        g_srNativeViewportFix?1:0,g_srNativeScissorFix?1:0,
+        g_mpScopedBackbufferRaster?1:0,g_mpAllowNativeHandoffTarget?1:0);
     Log(L"SR_NATIVE_MENU_CONFIG enabled=%d level_gate_rva=0x%llX hud_gate_rva=0x%llX "
         L"no_reallocation=1 original_menu_path=1",
         g_srNativeMenuOptIn?1:0,
         static_cast<unsigned long long>(kActiveLevelRva),
         static_cast<unsigned long long>(kHudRenderRva));
-    Log(L"SR_SCALING_CONFIG enabled=%d new_constructors_can_apply_mode=%d tested_display=1920x1080 experimental=1",
+    Log(L"SR_SCALING_CONFIG enabled=%d new_constructors_can_apply_mode=%d display=engine_selected experimental=1",
         g_srScaleOptIn?1:0,g_srReconfigureAtConstructor?1:0);
     Log(L"SR_PROBE_CONFIG enabled=%u engine_target_resize_experimental=%d visual_behavior_baseline_when_disabled=1",
         g_srProbeEnabled ? 1u : 0u,g_srScaleOptIn?1:0);
@@ -8388,6 +11332,7 @@ Log(L"SR_UI_TRACE_CONFIG enabled=%d marker=%ls budget=120_om_120_rs_180_draw rea
     }
     const MH_STATUS init = MH_Initialize();
     if (init != MH_OK) { Log(L"ERROR MH_Initialize=%d", init); return 4; }
+    MpInstallScopeShaderEarly();
     InstallEngineResetProbe(base); // read-only: console vid_restart is issued manually
     InstallFullFrameHook(base); // must be installed before any scaled renderer constructor
     InstallSRAllocationAudit(base); // opt-in selective resize, always logs original dimensions

@@ -68,7 +68,7 @@ if errorlevel 1 (
 )
 
 if not exist "build_out" mkdir "build_out"
-echo Building Anomaly NGX v0.91.7 (x64)...
+echo Building Anomaly NGX v0.92.0-rc21 (x64)...
 pushd "build_out"
 cl /nologo /W3 /O2 /EHsc /std:c++17 /MD /LD ^
  /I "%MINHOOK_DIR%\include" /I "%MINHOOK_DIR%\src" /I "%NGX_SDK_DIR%\include" ^

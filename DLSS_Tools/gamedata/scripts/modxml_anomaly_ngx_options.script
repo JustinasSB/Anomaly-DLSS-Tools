@@ -30,7 +30,7 @@ local function settings_path()
 end
 
 local function read_settings()
-    local state = { enabled = true, mode = "dlaa", preset = "k", jitter = 100, sharpness = 0, sss_sync = true, auto_restart = true }
+    local state = { enabled = true, mode = "dlaa", preset = "k", jitter = 80, sharpness = 0, sss_sync = true, auto_restart = true }
     local filename = settings_path()
     if not filename or not io or type(io.open) ~= "function" then return state end
     local f = io.open(filename, "rb")
@@ -141,7 +141,7 @@ local function install_menu_rows()
                         } }
                     -- type=track/val=2/min/max/step matches SSS23's MCM slider conventions.
                     group.gr[#group.gr + 1] = { id="anx_dlaa_jitter", type="track", val=2,
-                        min=0, max=125, step=5, def=100, curr={get_jitter} }
+                        min=0, max=125, step=5, def=80, curr={get_jitter} }
                     group.gr[#group.gr + 1] = { id="anx_dlaa_sharpness", type="track", val=2,
                         min=0, max=100, step=5, def=0, curr={get_sharpness} }
                     group.gr[#group.gr + 1] = { id="anx_dlaa_sss_sync", type="check", val=1,
@@ -242,6 +242,67 @@ local function restart_renderer()
         console:execute("vid_restart")
     else error("no console execution function") end
 end
+-- rc27: share the already-working GAMMA pause/resume actor callback.
+-- The native-first constructor remains intentional: NGX must initialize on
+-- native targets before the first engine-owned reduced reconstruction.
+local gamma_bootstrap = { ticks=0, checked=false, next_poll=0 }
+local function gamma_bootstrap_on_actor_update()
+    if gamma_bootstrap.checked or gamma_pause.active or gamma_pause.restore_pending or
+       gamma_reset.pending then return false end
+    if not (level and type(level.present)=="function" and level.present()) then
+        gamma_bootstrap.ticks=0;return false
+    end
+    -- A real actor update after the main menu is stronger than a stale menu
+    -- object flag. Do not use this to bypass an active in-game pause.
+    if gamma_reset.in_menu then gamma_reset.in_menu=false end
+    local now=time_continual and time_continual() or 0
+    if now>0 and now<gamma_bootstrap.next_poll then return false end
+    local token=gamma_pause_token()
+    local app=os and os.getenv and os.getenv("LOCALAPPDATA")
+    if not token or not app or not io or not io.open then return false end
+    local path=app.."\\anomaly_ngx\\gamma_bootstrap_v078.request"
+    local f=io.open(path,"rb")
+    if not f then
+        gamma_bootstrap.ticks=0
+        -- Native DLAA launches intentionally have no startup request.
+        -- Avoid per-frame file probes while waiting for NGX readiness.
+        local desired=read_settings()
+        if not desired.enabled or desired.mode=="dlaa" then gamma_bootstrap.checked=true
+        else gamma_bootstrap.next_poll=now+250 end
+        return false
+    end
+    local payload=f:read("*a") or "";f:close()
+    if payload:match("^consumed%s+"..token.."%s*$") then
+        gamma_bootstrap.checked=true;return false
+    end
+    if payload:match("^pending%s+(%d+_%d+)%s*$")~=token then
+        gamma_bootstrap.next_poll=now+250;return false
+    end
+    local allocated=gamma_pause_status()
+    local desired=read_settings()
+    if not desired.enabled or desired.mode=="dlaa" then
+        gamma_bootstrap.checked=true;return false
+    end
+    -- A token-matched pending marker itself proves native NGX readiness.
+    -- Status is supplemental because the optional pause feature owns it.
+    if allocated and allocated~="DLAA" then gamma_bootstrap.checked=true;return false end
+    gamma_bootstrap.ticks=gamma_bootstrap.ticks+1
+    if gamma_bootstrap.ticks<2 then return false end
+    -- Match the proven MP bootstrap: overwrite rather than delete a marker.
+    -- Claim BEFORE dispatch, so callback reentry cannot cause a second reset.
+    local claimed=io.open(path,"wb")
+    if not claimed then return false end
+    local wrote=claimed:write("consumed ",token,"\n")
+    local closed=claimed:close()
+    if not wrote or not closed then
+        printf("[Anomaly NGX] GAMMA_BOOTSTRAP_REFUSED reason=claim_write_failed")
+        return false
+    end
+    gamma_bootstrap.checked=true
+    local ok,err=pcall(restart_renderer)
+    if not ok then printf("[Anomaly NGX] GAMMA_BOOTSTRAP_RESTART_FAILED %s",tostring(err)) end
+    return true -- this update owns the single restart, even if dispatch fails
+end
 gamma_pause_update=function()
     if not gamma_pause.enabled or not gamma_pause.active or gamma_pause.sent or
        not gamma_reset.in_menu then return end
@@ -327,6 +388,7 @@ local function gamma_on_actor_update()
         end
         return -- pause transition owns this actor update
     end
+    if gamma_bootstrap_on_actor_update() then return end
     if not gamma_reset.pending or not gamma_reset.menu_closed or
        gamma_reset.in_menu then return end
     gamma_reset.resumed_ticks=gamma_reset.resumed_ticks+1
@@ -365,6 +427,9 @@ function on_game_end()
         UnregisterScriptCallback("actor_on_update",gamma_on_actor_update)
     end
     gamma_reset.registered=false
+    gamma_bootstrap.ticks=0
+    gamma_bootstrap.checked=false
+    gamma_bootstrap.next_poll=0
     gamma_reset.pending=nil -- Never dispatch across session boundaries.
     gamma_reset.menu_closed=false
     gamma_reset.in_menu=false

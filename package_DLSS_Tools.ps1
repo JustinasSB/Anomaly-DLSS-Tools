@@ -41,13 +41,23 @@ if (-not $feature) {
 }
 Copy-Item -LiteralPath $feature -Destination (Join-Path $stage 'tools\nvngx_dlss.dll') -Force
 
-$readme = Join-Path $mod 'README.txt'
-if (Test-Path -LiteralPath $readme -PathType Leaf) {
-    Copy-Item -LiteralPath $readme -Destination $stage -Force
-}
+# Never copy arbitrary README/release notes into the public MO2 archive.
+# This fixed installation card contains no tester details or machine metadata.
+$installText = @'
+DLSS_Tools - Installation
+
+Install DLSS_Tools.zip as a mod in Mod Organizer 2 and enable it.
+Create an executable entry using tools\Anomaly (DX11-NGX).exe.
+Leave the arguments and Start In fields empty.
+Launch through Mod Organizer 2, then configure DLSS/DLAA in Video > Basic.
+A compatible NVIDIA RTX GPU and DirectX 11 are required.
+
+For source, licensing and troubleshooting, see the project repository.
+'@
+$installPath = Join-Path $stage 'INSTALL.txt'
+[System.IO.File]::WriteAllText($installPath, $installText, [System.Text.UTF8Encoding]::new($false))
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
-$entries = @((Join-Path $stage 'gamedata'), (Join-Path $stage 'tools'))
-if (Test-Path -LiteralPath (Join-Path $stage 'README.txt')) { $entries += (Join-Path $stage 'README.txt') }
+$entries = @((Join-Path $stage 'gamedata'), (Join-Path $stage 'tools'), $installPath)
 Compress-Archive -LiteralPath $entries -DestinationPath $zip -CompressionLevel Optimal -Force
 if (-not (Test-Path -LiteralPath $zip -PathType Leaf)) { throw 'MO2 ZIP was not created.' }
 Write-Host "MO2 package ready: $zip"

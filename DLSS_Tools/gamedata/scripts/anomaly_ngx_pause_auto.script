@@ -8,7 +8,8 @@ local function release_info(...) end
 -- The renderer consumes a temporary in-memory override, not settings.ini.
 local pause_auto = { enabled=false, installing=false, in_menu=false,
     native_dispatched=false, pending=nil, seq=0, blocked=false,
-    resume_pending=false, resume_ticks=0, phantom_quit=0, menu_serial=0 }
+    resume_pending=false, resume_ticks=0, phantom_quit=0, menu_serial=0,
+    early_pending=false, early_dispatching=false, early_wait=nil }
 -- v080 multiplayer main-menu bootstrap. This is intentionally in the SAME
 -- script that already completed pause_auto.ready / native / restore handshakes.
 -- No GAMMA marker is ever written, and no C++ code executes vid_restart.
@@ -118,7 +119,7 @@ local function pause_auto_pump(source)
     local f=ack and io and io.open and io.open(ack,"rb")
     if not f then
         local now=(time_continual and time_continual() or 0)
-        if p.since and now-p.since>5000 then
+        if p.since and now-p.since>12000 then
             printf("[Anomaly NGX] PAUSE_AUTO_TIMEOUT verb=%s, bridge ack missing",p.verb)
             pause_auto.pending=nil
         end
@@ -184,12 +185,98 @@ local function pause_auto_saved_mode()
     return mode
 end
 
+-- rc27 fast path. The bridge publishes its actual allocation and generation
+-- after the original constructor returns. A per-launch token prevents stale
+-- status from enabling an early restart on another executable/session.
+local function pause_auto_early_status()
+    local token=os and os.getenv and os.getenv("ANOMALY_NGX_BOOTSTRAP_V078_TOKEN")
+    local path=pause_auto_path("status")
+    if type(token)~="string" or not token:match("^%d+_%d+$") or not path then return nil end
+    local f=io and io.open and io.open(path,"rb")
+    if not f then return nil end
+    local data=f:read("*a") or "";f:close()
+    local mode,seen,gen=data:match("^allocated%s+(%u[%u_]*)%s+(%d+_%d+)%s+(%d+)%s*$")
+    if seen~=token or not gen then return nil end
+    if mode~="DLAA" and mode~="QUALITY" and mode~="BALANCED" and
+       mode~="PERFORMANCE" and mode~="ULTRA_PERFORMANCE" then return nil end
+    return mode,token,gen
+end
+local function pause_auto_cancel_early()
+    local path=pause_auto_path("early")
+    if path and os and os.remove and not os.remove(path) then
+        -- Win32 may deny deletion; overwrite any surviving request instead.
+        local f=io and io.open and io.open(path,"wb")
+        if f then f:write("cancelled\n");f:close() end
+    end
+    pause_auto.early_pending=false
+    pause_auto.early_wait=nil
+end
+-- Publish menu intent at init, before the first Update or rendered frame.
+-- Preview is frame-only; only native authorizes the constructor override.
+local function pause_auto_write_early(verb,token,gen)
+    local path=pause_auto_path("early")
+    local f=path and io and io.open and io.open(path,"wb")
+    if not f then return false end
+    local wrote=f:write(verb," ",token," ",gen,"\n")
+    local closed=f:close()
+    return not not (wrote and closed)
+end
+local function pause_auto_early_update()
+    if not pause_auto.enabled or pause_auto.blocked or not pause_auto.in_menu or
+       pause_auto.early_dispatching then return false end
+    if pause_auto.early_wait then
+        local mode,_,gen=pause_auto_early_status()
+        if mode=="DLAA" and gen~=pause_auto.early_wait.gen then
+            pause_auto.early_wait=nil
+            pause_auto.native_dispatched=true
+        elseif (time_continual and time_continual() or 0)-pause_auto.early_wait.since>12000 then
+            pause_auto_cancel_early()
+            printf("[Anomaly NGX] MP_PAUSE_EARLY_TIMEOUT falling back to confirmed pause")
+            pause_auto_write("native")
+        end
+        return false
+    end
+    if not pause_auto.early_pending then return false end
+    pause_auto.early_pending=false
+    local mode,token,gen=pause_auto_early_status()
+    if not mode or mode=="DLAA" or not (level and level.present and level.present()) then
+        pause_auto_cancel_early();pause_auto_write("native");return false
+    end
+    if not pause_auto_write_early("native",token,gen) then
+        pause_auto_cancel_early();pause_auto_write("native");return false
+    end
+    -- No render-thread round trip: the constructor consumes this command
+    -- before choosing allocations. Never execute restart inside menu init,
+    -- a D3D hook, or while calling the original menu Update.
+    pause_auto.pending=nil
+    pause_auto.early_dispatching=true
+    pause_auto.early_wait={gen=gen,since=(time_continual and time_continual() or 0)}
+    pause_auto.native_dispatched=true -- set before possible synthetic quit/init
+    local ok,err=pcall(function()
+        if type(exec_console_cmd)=="function" then exec_console_cmd("vid_restart")
+        elseif type(get_console)=="function" then
+            local c=get_console()
+            if not c then error("engine console object unavailable") end
+            c:execute("vid_restart")
+        else error("no console dispatch API") end
+    end)
+    pause_auto.early_dispatching=false
+    if not ok then
+        pause_auto_cancel_early()
+        printf("[Anomaly NGX] MP_PAUSE_EARLY_RESTART_FAILED %s",tostring(err))
+        if pause_auto.in_menu then pause_auto_write("native") end
+    end
+    -- The restart may destroy self. Do not call its old Update this tick.
+    return true
+end
 local function pause_auto_patch_menu_update()
     if pause_auto.update_patched then return true end
     local mm=ui_main_menu and ui_main_menu.main_menu
     if not mm or type(mm.Update)~="function" then return false end
     local previous=mm.Update
     mm.Update=function(self,...)
+        if pause_auto.early_dispatching then return end
+        if pause_auto_early_update() then return end
         local result=previous(self,...)
         pause_auto_pump("menu_update")
         return result
@@ -213,12 +300,32 @@ local function pause_auto_on_menu_init(wnd)
     pause_auto_patch_menu_update()
     release_info("[Anomaly NGX] PAUSE_AUTO_MENU_OPEN serial=%d reenter=%s",
         pause_auto.menu_serial,tostring(reenter))
-    -- C++ idempotently responds already_native if allocations are native.
-    pause_auto_write("native")
+    -- A reset may reconstruct the menu while the early dispatch is on stack.
+    -- Never queue a duplicate request for that synthetic init.
+    if pause_auto.early_dispatching or pause_auto.early_wait then return end
+    local allocated,token,gen=pause_auto_early_status()
+    if pause_auto.update_patched and allocated and allocated~="DLAA" then
+        pause_auto.early_pending=true
+        pause_auto.pending=nil
+        if not pause_auto_write_early("preview",token,gen) then
+            printf("[Anomaly NGX] MP_PAUSE_PREVIEW_WRITE_FAILED")
+        end
+    else
+        -- Old DLL, missing status, or native allocation: retain the verified
+        -- render-confirmed handshake, including already_native handling.
+        pause_auto_write("native")
+    end
 end
 local function pause_auto_on_menu_quit()
     if not pause_auto.enabled or not pause_auto.in_menu then return end
     pause_auto.in_menu=false
+    -- Real close before dispatch must invalidate the first-frame intent.
+    -- A synthetic quit during vid_restart must retain the constructor command.
+    if not pause_auto.early_dispatching and not pause_auto.early_wait then
+        pause_auto_cancel_early()
+    else
+        pause_auto.early_pending=false
+    end
     pause_auto.resume_pending=true
     pause_auto.resume_ticks=0
     pause_auto.phantom_quit=pause_auto.phantom_quit+1
@@ -231,6 +338,7 @@ local function pause_auto_on_console_execute(cmd)
     if not pause_auto.enabled or type(cmd)~="string" then return end
     if cmd:lower():match("^%s*disconnect") then
         pause_auto.blocked=true
+        pause_auto_cancel_early()
         pause_auto.in_menu=false
         pause_auto.native_dispatched=false
         pause_auto.resume_pending=false
@@ -239,6 +347,10 @@ local function pause_auto_on_console_execute(cmd)
     end
 end
 local function pause_auto_on_actor_update()
+    if pause_auto.early_dispatching then return end
+    -- Real actor updates prove the menu is no longer controlling the frame.
+    -- Cancel unconsumed early commands before any resume reconstruction.
+    if pause_auto.early_pending or pause_auto.early_wait then pause_auto_cancel_early() end
     pause_auto_pump("actor_update")
     -- The bootstrap is owned here, by this already-working Lua callback.
     mp_bootstrap_on_actor_update()
@@ -299,6 +411,7 @@ function on_game_end()
         UnregisterScriptCallback("on_console_execute", pause_auto_on_console_execute)
         UnregisterScriptCallback("actor_on_update", pause_auto_on_actor_update)
     end
+    pause_auto_cancel_early()
     pause_auto.enabled=false
     pause_auto.installing=false
     pause_auto.in_menu=false
